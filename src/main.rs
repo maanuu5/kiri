@@ -99,6 +99,7 @@ fn main() {
         }
     };
     let mut fsm = CatFsm::new(current_scale);
+    fsm.allow_close_pinned = config.detector.allow_close_pinned;
 
     let mut last_tick = Instant::now();
     let target_frame_duration = Duration::from_micros(16_667); // 60 FPS = ~16.6ms
@@ -165,6 +166,13 @@ fn main() {
 
             match action {
                 FsmAction::None => {}
+                FsmAction::AlertSound => {
+                    if config.sound_enabled {
+                        unsafe {
+                            let _ = MessageBeep(0);
+                        }
+                    }
+                }
                 FsmAction::ExecuteSwat => {
                     println!("\n==================================================");
                     println!(">>> [IMPACT FRAME 11] Paw slams down on 'X' button!");
@@ -181,6 +189,9 @@ fn main() {
                             let _ = MessageBeep(0);
                         }
                     }
+                }
+                FsmAction::NudgeOnly => {
+                    println!(">>> [PINNED TAB GUARD] Visual paw nudge played (pinned tab left open).");
                 }
                 FsmAction::HideOverlay => {
                     overlay.hide();

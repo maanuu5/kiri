@@ -1,4 +1,7 @@
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SM_CYSCREEN,
 };
@@ -7,12 +10,15 @@ use crate::animator::{AnimationClip, Animator};
 use crate::browser::RelativeRect;
 use crate::config::StrikeLevel;
 use crate::sprite::FacingDirection;
+use crate::uia_tab::TabStripOrientation;
 use crate::watcher::BrowserTelemetry;
 
 /// Paw tip & ground baseline offsets in unscaled 32x32 sprite coordinates (facing right).
 pub const PAW_OFFSET_X: f32 = 26.0;
 pub const PAW_OFFSET_Y: f32 = 24.0;
 pub const SPRITE_CELL_SIZE: f32 = 32.0;
+/// Window drag speed threshold (px/sec) above which the cat falls off the tab bar.
+const RAPID_DRAG_SPEED_PX_PER_SEC: f32 = 900.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatState {
@@ -41,8 +47,12 @@ pub enum CatState {
 pub enum FsmAction {
     /// Continue rendering normal frame.
     None,
+    /// Alert state entered (plays optional alert sound).
+    AlertSound,
     /// Swat impact frame reached! Execute tab close and optional sound.
     ExecuteSwat,
+    /// Swat impact frame reached on a pinned tab (visual nudge only, tab left intact).
+    NudgeOnly,
     /// Cat has completed its exit and should hide (returning to 0.0% CPU).
     HideOverlay,
 }
@@ -53,13 +63,16 @@ pub struct CatFsm {
     pub state: CatState,
     pub animator: Animator,
     pub scale: f32,
+    pub allow_close_pinned: bool,
 
     // Window tracking state
     pub target_hwnd: HWND,
     pub tab_strip_relative: Option<RelativeRect>,
+    pub tab_strip_orientation: Option<TabStripOrientation>,
     pub close_button_relative: Option<RelativeRect>,
     pub is_maximized: bool,
     pub is_fullscreen: bool,
+    pub is_pinned: bool,
 
     // Movement & patrol bounds
     patrol_left: f32,
@@ -69,6 +82,7 @@ pub struct CatFsm {
 
     // Swatting phase tracking
     swat_fired: bool,
+    alert_sound_pending: bool,
     exit_target_x: f32,
 
     // Falling physics
@@ -86,16 +100,20 @@ impl CatFsm {
             state: CatState::Hidden,
             animator: Animator::new(scale_f),
             scale: scale_f,
+            allow_close_pinned: false,
             target_hwnd: HWND::default(),
             tab_strip_relative: None,
+            tab_strip_orientation: None,
             close_button_relative: None,
             is_maximized: false,
             is_fullscreen: false,
+            is_pinned: false,
             patrol_left: 0.0,
             patrol_right: 0.0,
             patrol_direction: FacingDirection::Right,
             patrol_timer: 0.0,
             swat_fired: false,
+            alert_sound_pending: false,
             exit_target_x: 0.0,
             vel_y: 0.0,
             gravity: 1200.0 * scale_f,
@@ -107,9 +125,11 @@ impl CatFsm {
     pub fn apply_telemetry(&mut self, telemetry: &BrowserTelemetry) {
         self.target_hwnd = HWND(telemetry.hwnd as *mut _);
         self.tab_strip_relative = telemetry.tab_strip_relative;
+        self.tab_strip_orientation = telemetry.tab_strip_orientation;
         self.close_button_relative = telemetry.close_button_relative;
         self.is_maximized = telemetry.is_maximized;
         self.is_fullscreen = telemetry.is_fullscreen;
+        self.is_pinned = telemetry.is_pinned;
 
         if !self.target_hwnd.0.is_null() {
             let mut rect = RECT::default();
@@ -190,7 +210,21 @@ impl CatFsm {
                 let mut rect = RECT::default();
                 let ok = unsafe { GetWindowRect(self.target_hwnd, &mut rect) };
                 if ok.is_ok() {
+                    let dx = (rect.left - self.last_window_rect.left) as f32;
+                    let dy = (rect.top - self.last_window_rect.top) as f32;
+                    let has_prev = self.last_window_rect.right > self.last_window_rect.left;
                     self.last_window_rect = rect;
+
+                    if has_prev && self.state != CatState::Falling {
+                        let speed = (dx * dx + dy * dy).sqrt() / dt.max(0.001);
+                        if speed > RAPID_DRAG_SPEED_PX_PER_SEC {
+                            // Violent window drag shakes the cat off the ledge
+                            self.start_falling();
+                        } else {
+                            // Glue horizontally to gentle window drags without lag
+                            self.animator.pos_x += dx;
+                        }
+                    }
                 }
 
                 // Alt+Tab guard: if user switched to another application
@@ -203,7 +237,12 @@ impl CatFsm {
         }
 
         // 2. State-specific motion and animation update
-        let mut action = FsmAction::None;
+        let mut action = if self.alert_sound_pending {
+            self.alert_sound_pending = false;
+            FsmAction::AlertSound
+        } else {
+            FsmAction::None
+        };
 
         match self.state {
             CatState::Hidden => FsmAction::None,
@@ -211,14 +250,14 @@ impl CatFsm {
             CatState::Peeking => {
                 self.align_to_tab_bar_ledge();
                 self.animator.update(dt);
-                FsmAction::None
+                action
             }
 
             CatState::Patrolling => {
                 self.align_to_tab_bar_ledge();
                 self.update_patrol(dt);
                 self.animator.update(dt);
-                FsmAction::None
+                action
             }
 
             CatState::Alert => {
@@ -227,7 +266,7 @@ impl CatFsm {
                 if self.animator.is_finished {
                     self.transition_to(CatState::WalkingToTarget);
                 }
-                FsmAction::None
+                action
             }
 
             CatState::WalkingToTarget => {
@@ -239,7 +278,7 @@ impl CatFsm {
                 if arrived {
                     self.transition_to(CatState::SwatSequence);
                 }
-                FsmAction::None
+                action
             }
 
             CatState::SwatSequence => {
@@ -258,7 +297,11 @@ impl CatFsm {
                             self.animator.play(AnimationClip::Impact);
                             if !self.swat_fired {
                                 self.swat_fired = true;
-                                action = FsmAction::ExecuteSwat;
+                                action = if self.is_pinned && !self.allow_close_pinned {
+                                    FsmAction::NudgeOnly
+                                } else {
+                                    FsmAction::ExecuteSwat
+                                };
                             }
                         }
                     }
@@ -328,9 +371,8 @@ impl CatFsm {
                 self.animator.pos_y += self.vel_y * dt;
                 self.animator.update(dt);
 
-                // Stop at monitor work area / taskbar
-                let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-                let floor_y = (screen_h - (SPRITE_CELL_SIZE * self.scale) as i32 - 40) as f32;
+                // Stop at the active monitor's work-area bottom (right above Windows taskbar)
+                let floor_y = self.monitor_floor_y();
 
                 if self.animator.pos_y >= floor_y {
                     self.animator.pos_y = floor_y;
@@ -339,6 +381,27 @@ impl CatFsm {
                 }
                 action
             }
+        }
+    }
+
+    /// Queries the work-area bottom of whichever monitor currently contains the cat
+    /// (supports multi-monitor DPI and negative screen coordinates).
+    fn monitor_floor_y(&self) -> f32 {
+        unsafe {
+            let pt = POINT {
+                x: self.animator.pos_x.round() as i32,
+                y: self.animator.pos_y.round() as i32,
+            };
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return info.rcWork.bottom as f32 - (PAW_OFFSET_Y * self.scale);
+            }
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            (screen_h - 40) as f32 - (PAW_OFFSET_Y * self.scale)
         }
     }
 
@@ -353,8 +416,11 @@ impl CatFsm {
                     target_center_x - ((SPRITE_CELL_SIZE - PAW_OFFSET_X) * self.scale)
                 }
             }
+        } else if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
+            // Vertical tabs: patrol to top-left toolbar area near tabs
+            (self.last_window_rect.left + 80) as f32
         } else {
-            // Default to right edge of tab strip if close button rect is not available
+            // Pinned tabs or fallback: target near right edge of tab strip
             (self.last_window_rect.right - 100) as f32
         }
     }
@@ -362,6 +428,16 @@ impl CatFsm {
     /// Aligns Y coordinate and perching ledge with the browser tab bar.
     pub fn align_to_tab_bar_ledge(&mut self) {
         let scaled_h = SPRITE_CELL_SIZE * self.scale;
+
+        if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
+            // Vertical Tabs Guard (Edge/Brave/Vivaldi): perch along top toolbar edge
+            if self.is_maximized || (self.last_window_rect.top as f32) < scaled_h {
+                self.animator.pos_y = self.last_window_rect.top.max(0) as f32;
+            } else {
+                self.animator.pos_y = (self.last_window_rect.top as f32) - (PAW_OFFSET_Y * self.scale);
+            }
+            return;
+        }
 
         if let Some(strip) = self.tab_strip_relative {
             let screen_strip_top = (self.last_window_rect.top + strip.rel_y) as f32;
@@ -383,7 +459,11 @@ impl CatFsm {
     }
 
     fn update_patrol(&mut self, dt: f32) {
-        if let Some(strip) = self.tab_strip_relative {
+        if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
+            self.patrol_left = (self.last_window_rect.left + 60) as f32;
+            self.patrol_right = (self.last_window_rect.right - 120)
+                .max(self.last_window_rect.left + 160) as f32;
+        } else if let Some(strip) = self.tab_strip_relative {
             self.patrol_left = (self.last_window_rect.left + strip.rel_x + 20) as f32;
             self.patrol_right =
                 ((self.last_window_rect.left + strip.rel_x + strip.width - 60) as f32).max(self.patrol_left + 100.0);
@@ -438,6 +518,7 @@ impl CatFsm {
         self.transition_to(CatState::Alert);
         self.animator.play(AnimationClip::Alert);
         self.swat_fired = false;
+        self.alert_sound_pending = true;
     }
 
     fn start_confused_abort(&mut self) {
@@ -583,5 +664,19 @@ mod tests {
         let action = fsm.update(0.016);
         assert_eq!(action, FsmAction::None);
         assert_eq!(fsm.state, CatState::SmugExit);
+    }
+
+    #[test]
+    fn test_pinned_tab_nudge_guard() {
+        let mut fsm = CatFsm::new(2);
+        fsm.is_pinned = true;
+        fsm.allow_close_pinned = false;
+        fsm.transition_to(CatState::SwatSequence);
+
+        fsm.animator.update(0.130);
+        let _ = fsm.update(0.016);
+        fsm.animator.update(0.190);
+        let action = fsm.update(0.016);
+        assert_eq!(action, FsmAction::NudgeOnly);
     }
 }
