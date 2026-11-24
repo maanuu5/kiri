@@ -8,12 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
 };
 
-#[link(name = "user32")]
-extern "system" {
-    fn MessageBeep(uType: u32) -> i32;
-}
-
 mod animator;
+mod audio;
 mod browser;
 mod cat_fsm;
 mod closer;
@@ -167,11 +163,7 @@ fn main() {
             match action {
                 FsmAction::None => {}
                 FsmAction::AlertSound => {
-                    if config.sound_enabled {
-                        unsafe {
-                            let _ = MessageBeep(0);
-                        }
-                    }
+                    audio::play_meow(config.sound_enabled);
                 }
                 FsmAction::ExecuteSwat => {
                     println!("\n==================================================");
@@ -184,14 +176,11 @@ fn main() {
                         println!(">>> [NUDGE MODE] Swat simulated (tab left open).");
                     }
 
-                    if config.sound_enabled {
-                        unsafe {
-                            let _ = MessageBeep(0);
-                        }
-                    }
+                    audio::play_bap(config.sound_enabled);
                 }
                 FsmAction::NudgeOnly => {
                     println!(">>> [PINNED TAB GUARD] Visual paw nudge played (pinned tab left open).");
+                    audio::play_bap(config.sound_enabled);
                 }
                 FsmAction::HideOverlay => {
                     overlay.hide();
