@@ -67,6 +67,7 @@ pub fn spawn_watcher_thread(
         let automation = match UIAutomation::new() {
             Ok(a) => a,
             Err(e) => {
+                crate::logger::log_error(&format!("Failed to initialize UIAutomation: {e}"));
                 eprintln!("[Kiri Watcher] Failed to initialize UIAutomation: {e}");
                 unsafe { CoUninitialize() };
                 return;

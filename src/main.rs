@@ -15,6 +15,7 @@ mod cat_fsm;
 mod closer;
 mod config;
 mod detector;
+mod logger;
 mod overlay;
 mod sprite;
 mod uia_address;
@@ -53,6 +54,7 @@ fn pump_windows_messages() {
 }
 
 fn main() {
+    logger::init();
     println!("==================================================");
     println!("   Kiri (切り) — Pixel Cat Doomscroll Patrol");
     println!("==================================================");
@@ -90,6 +92,7 @@ fn main() {
     let mut overlay = match CatOverlay::new(sprite_bank.width(), sprite_bank.height()) {
         Ok(ov) => ov,
         Err(e) => {
+            logger::log_error(&format!("Failed to initialize transparent layered overlay: {e}"));
             eprintln!("Failed to initialize transparent layered overlay: {e}");
             return;
         }
@@ -130,6 +133,7 @@ fn main() {
                         last_tick = Instant::now();
                     }
                     WatcherEvent::SwatExecuted(result) => {
+                        logger::log_info(&format!("Swat executed: {:?}", result));
                         println!(">>> [SWAT RESULT]: {:?}", result);
                     }
                 },
@@ -152,6 +156,7 @@ fn main() {
                         fsm.apply_telemetry(&telemetry);
                     }
                     WatcherEvent::SwatExecuted(result) => {
+                        logger::log_info(&format!("Swat executed: {:?}", result));
                         println!(">>> [SWAT RESULT]: {:?}", result);
                     }
                 }
