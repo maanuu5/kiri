@@ -4,13 +4,15 @@ use std::time::{Duration, Instant};
 
 use uiautomation::core::UIAutomation;
 use uiautomation::types::Handle;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::browser::{get_foreground_browser_info, RelativeRect};
 use crate::closer::{execute_safe_tab_close, CloseResult};
 use crate::config::DetectorConfig;
 use crate::detector::{DetectorStatus, DoomscrollDetector};
+use crate::overlay::WM_APP_WAKE;
 use crate::uia_address::AddressBarScanner;
 use crate::uia_tab::{find_active_tab_telemetry, TabStripOrientation};
 use crate::url_matcher::normalize_url;
@@ -20,6 +22,10 @@ use crate::url_matcher::normalize_url;
 pub enum WatcherCommand {
     /// Request immediate race-safe execution of the tab close.
     ExecuteSwat,
+    /// Hot-reload detector rules or thresholds from tray menu/config.
+    UpdateConfig(DetectorConfig),
+    /// Pause or resume detection (15-minute snooze toggle).
+    SetSnoozed(bool),
     /// Request clean shutdown of the watcher thread.
     Stop,
 }
@@ -57,7 +63,21 @@ pub fn spawn_watcher_thread(
     config: DetectorConfig,
     cmd_rx: Receiver<WatcherCommand>,
     event_tx: Sender<WatcherEvent>,
+    wake_hwnd: isize,
 ) -> thread::JoinHandle<()> {
+    let post_wake = move || {
+        if wake_hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(wake_hwnd as *mut _)),
+                    WM_APP_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    };
+
     thread::spawn(move || {
         // Initialize COM as Multi-Threaded Apartment on this dedicated thread
         unsafe {
@@ -82,6 +102,8 @@ pub fn spawn_watcher_thread(
         let mut last_is_pinned = false;
         let mut last_url_matching = false;
         let mut last_swat_time: Option<Instant> = None;
+        let mut snoozed = false;
+        let mut ui_is_idle = true;
 
         loop {
             // Check for incoming commands
@@ -90,6 +112,23 @@ pub fn spawn_watcher_thread(
                     WatcherCommand::Stop => {
                         unsafe { CoUninitialize() };
                         return;
+                    }
+                    WatcherCommand::UpdateConfig(new_cfg) => {
+                        detector = DoomscrollDetector::new(new_cfg);
+                        ui_is_idle = false;
+                    }
+                    WatcherCommand::SetSnoozed(paused) => {
+                        snoozed = paused;
+                        if paused {
+                            detector.reset();
+                            last_close_btn = None;
+                            last_url_matching = false;
+                            if !ui_is_idle {
+                                ui_is_idle = true;
+                                let _ = event_tx.send(WatcherEvent::Idle);
+                                post_wake();
+                            }
+                        }
                     }
                     WatcherCommand::ExecuteSwat => {
                         let now = Instant::now();
@@ -113,6 +152,7 @@ pub fn spawn_watcher_thread(
                                 last_close_btn = None;
                                 last_url_matching = false;
                                 let _ = event_tx.send(WatcherEvent::SwatExecuted(result));
+                                post_wake();
                             }
                         }
                     }
@@ -120,6 +160,11 @@ pub fn spawn_watcher_thread(
             }
 
             let start_tick = Instant::now();
+
+            if snoozed {
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            }
 
             // 1. Inspect foreground window
             if let Some(browser) = get_foreground_browser_info() {
@@ -130,7 +175,11 @@ pub fn spawn_watcher_thread(
                 }
 
                 if browser.is_fullscreen {
-                    let _ = event_tx.send(WatcherEvent::Idle);
+                    if !ui_is_idle {
+                        ui_is_idle = true;
+                        let _ = event_tx.send(WatcherEvent::Idle);
+                        post_wake();
+                    }
                 } else {
                     let mut current_url = None;
                     let mut norm_url = None;
@@ -155,7 +204,11 @@ pub fn spawn_watcher_thread(
                         let mut close_button_relative = None;
                         let mut is_pinned = false;
 
-                        // 4. Query tab strip and close button geometry when active
+                        let is_relevant = status.matched_rule.is_some()
+                            || status.current_strike.as_u8() > 0
+                            || status.cooled_down
+                            || !ui_is_idle;
+
                         if status.matched_rule.is_some() || status.current_strike.as_u8() > 0 {
                             if let Ok(Some(tab_info)) =
                                 find_active_tab_telemetry(&automation, &root_elem)
@@ -178,22 +231,29 @@ pub fn spawn_watcher_thread(
                             last_close_btn = None;
                         }
 
-                        let telemetry = BrowserTelemetry {
-                            process_name: browser.process_name,
-                            hwnd: browser.hwnd.0 as isize,
-                            is_maximized: browser.is_maximized,
-                            is_fullscreen: browser.is_fullscreen,
-                            current_url,
-                            normalized_url: norm_url,
-                            matched_rule: status.matched_rule.clone(),
-                            detector: status,
-                            tab_strip_relative,
-                            tab_strip_orientation,
-                            close_button_relative,
-                            is_pinned,
-                        };
+                        if is_relevant {
+                            let still_active =
+                                status.matched_rule.is_some() || status.current_strike.as_u8() > 0;
+                            ui_is_idle = !still_active;
 
-                        let _ = event_tx.send(WatcherEvent::Active(telemetry));
+                            let telemetry = BrowserTelemetry {
+                                process_name: browser.process_name,
+                                hwnd: browser.hwnd.0 as isize,
+                                is_maximized: browser.is_maximized,
+                                is_fullscreen: browser.is_fullscreen,
+                                current_url,
+                                normalized_url: norm_url,
+                                matched_rule: status.matched_rule.clone(),
+                                detector: status,
+                                tab_strip_relative,
+                                tab_strip_orientation,
+                                close_button_relative,
+                                is_pinned,
+                            };
+
+                            let _ = event_tx.send(WatcherEvent::Active(telemetry));
+                            post_wake();
+                        }
                     }
                 }
             } else {
@@ -202,7 +262,11 @@ pub fn spawn_watcher_thread(
                 address_scanner.invalidate();
                 // Feed None to detector to trigger cooldown decay when away from browser
                 let _ = detector.update(None, Instant::now());
-                let _ = event_tx.send(WatcherEvent::Idle);
+                if !ui_is_idle {
+                    ui_is_idle = true;
+                    let _ = event_tx.send(WatcherEvent::Idle);
+                    post_wake();
+                }
             }
 
             // Sleep remainder of ~400ms polling cycle

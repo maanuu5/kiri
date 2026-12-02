@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ptr::null_mut;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -6,14 +7,26 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ, RGBQUAD,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, ShowWindow,
-    UpdateLayeredWindow, HCURSOR, HICON, SW_HIDE, SW_SHOWNA, ULW_ALPHA, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostQuitMessage, RegisterClassExW,
+    SetTimer, ShowWindow, UpdateLayeredWindow, HCURSOR, HICON, SW_HIDE, SW_SHOWNA, ULW_ALPHA,
+    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WINDOW_CLASS_NAME: &windows::core::PCWSTR = &w!("KiriCatOverlayWindowClass");
+pub const WM_APP_WAKE: u32 = WM_APP + 1;
+pub const WM_APP_TRAY: u32 = WM_APP + 2;
+pub const FRAME_TIMER_ID: usize = 1;
+
+thread_local! {
+    static FRAME_TICK_PENDING: Cell<bool> = const { Cell::new(false) };
+    static TRAY_CLICK_PENDING: Cell<bool> = const { Cell::new(false) };
+    static HOTKEY_PENDING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Win32 layered, transparent, click-through overlay window for rendering the pixel cat.
 pub struct CatOverlay {
@@ -25,6 +38,7 @@ pub struct CatOverlay {
     pub width: i32,
     pub height: i32,
     pub is_visible: bool,
+    pub timer_active: bool,
 }
 
 impl CatOverlay {
@@ -86,6 +100,7 @@ impl CatOverlay {
                 width,
                 height,
                 is_visible: false,
+                timer_active: false,
             })
         }
     }
@@ -140,10 +155,48 @@ impl CatOverlay {
 
     /// Hides the overlay window (returns to 0.0% idle CPU).
     pub fn hide(&mut self) {
+        self.stop_frame_timer();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             self.is_visible = false;
         }
+    }
+
+    /// Starts the 60 FPS Win32 frame timer (16ms interval + 1ms multimedia resolution).
+    pub fn start_frame_timer(&mut self) {
+        if self.timer_active {
+            return;
+        }
+        unsafe {
+            timeBeginPeriod(1);
+            SetTimer(Some(self.hwnd), FRAME_TIMER_ID, 16, None);
+        }
+        self.timer_active = true;
+    }
+
+    /// Stops the 60 FPS timer cleanly so idle CPU returns to 0.0%.
+    pub fn stop_frame_timer(&mut self) {
+        if !self.timer_active {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), FRAME_TIMER_ID);
+            timeEndPeriod(1);
+        }
+        self.timer_active = false;
+        FRAME_TICK_PENDING.with(|f| f.set(false));
+    }
+
+    pub fn take_frame_tick() -> bool {
+        FRAME_TICK_PENDING.with(|f| f.replace(false))
+    }
+
+    pub fn take_tray_click() -> bool {
+        TRAY_CLICK_PENDING.with(|f| f.replace(false))
+    }
+
+    pub fn take_hotkey_trigger() -> bool {
+        HOTKEY_PENDING.with(|f| f.replace(false))
     }
 
     /// Re-allocates the underlying DIB section when DPI scale changes.
@@ -169,6 +222,7 @@ impl CatOverlay {
 
 impl Drop for CatOverlay {
     fn drop(&mut self) {
+        self.stop_frame_timer();
         unsafe {
             SelectObject(self.mem_dc, self.old_bitmap);
             let _ = DeleteObject(self.dib_bitmap.into());
@@ -211,12 +265,34 @@ unsafe fn create_dib_section(hdc: HDC, width: i32, height: i32) -> (HBITMAP, *mu
     (dib, bits as *mut u8)
 }
 
-/// Minimal DefWindowProc message handler for borderless popup window.
+/// Window message handler driving 60 FPS frame ticks, tray clicks, hotkeys, and wakeups.
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    match msg {
+        WM_TIMER if wparam.0 == FRAME_TIMER_ID => {
+            FRAME_TICK_PENDING.with(|f| f.set(true));
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let sub = lparam.0 as u32;
+            if sub == WM_RBUTTONUP || sub == WM_LBUTTONUP || sub == WM_CONTEXTMENU {
+                TRAY_CLICK_PENDING.with(|f| f.set(true));
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            HOTKEY_PENDING.with(|f| f.set(true));
+            LRESULT(0)
+        }
+        WM_APP_WAKE => LRESULT(0),
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
