@@ -14,6 +14,7 @@ mod cat_fsm;
 mod closer;
 mod config;
 mod detector;
+mod hygiene;
 mod logger;
 mod overlay;
 mod sprite;
@@ -43,6 +44,13 @@ fn compute_scale(hwnd: HWND) -> u32 {
 }
 
 fn main() {
+    let _instance_guard = match hygiene::SingleInstanceGuard::acquire() {
+        Some(g) => g,
+        None => {
+            // Second launch exits silently per system hygiene spec
+            return;
+        }
+    };
     logger::init();
     println!("==================================================");
     println!("   Kiri (切り) — Pixel Cat Doomscroll Patrol");
