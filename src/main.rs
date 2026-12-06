@@ -18,6 +18,7 @@ mod hygiene;
 mod logger;
 mod overlay;
 mod sprite;
+mod tray;
 mod uia_address;
 mod uia_tab;
 mod url_matcher;
