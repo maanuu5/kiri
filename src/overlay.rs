@@ -21,11 +21,13 @@ const WINDOW_CLASS_NAME: &windows::core::PCWSTR = &w!("KiriCatOverlayWindowClass
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const FRAME_TIMER_ID: usize = 1;
+pub const SNOOZE_TIMER_ID: usize = 2;
 
 thread_local! {
     static FRAME_TICK_PENDING: Cell<bool> = const { Cell::new(false) };
     static TRAY_CLICK_PENDING: Cell<bool> = const { Cell::new(false) };
     static HOTKEY_PENDING: Cell<bool> = const { Cell::new(false) };
+    static SNOOZE_EXPIRED_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Win32 layered, transparent, click-through overlay window for rendering the pixel cat.
@@ -199,6 +201,23 @@ impl CatOverlay {
         HOTKEY_PENDING.with(|f| f.replace(false))
     }
 
+    pub fn start_snooze_timer(&self, ms: u32) {
+        unsafe {
+            SetTimer(Some(self.hwnd), SNOOZE_TIMER_ID, ms, None);
+        }
+    }
+
+    pub fn stop_snooze_timer(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), SNOOZE_TIMER_ID);
+        }
+        SNOOZE_EXPIRED_PENDING.with(|f| f.set(false));
+    }
+
+    pub fn take_snooze_expired() -> bool {
+        SNOOZE_EXPIRED_PENDING.with(|f| f.replace(false))
+    }
+
     /// Re-allocates the underlying DIB section when DPI scale changes.
     pub fn resize(&mut self, new_width: i32, new_height: i32) {
         if self.width == new_width && self.height == new_height {
@@ -275,6 +294,11 @@ unsafe extern "system" fn overlay_wnd_proc(
     match msg {
         WM_TIMER if wparam.0 == FRAME_TIMER_ID => {
             FRAME_TICK_PENDING.with(|f| f.set(true));
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SNOOZE_TIMER_ID => {
+            let _ = KillTimer(Some(hwnd), SNOOZE_TIMER_ID);
+            SNOOZE_EXPIRED_PENDING.with(|f| f.set(true));
             LRESULT(0)
         }
         WM_APP_TRAY => {

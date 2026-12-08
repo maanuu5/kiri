@@ -4,7 +4,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    DispatchMessageW, GetMessageW, PostQuitMessage, TranslateMessage, MSG,
 };
 
 mod animator;
@@ -25,9 +25,12 @@ mod url_matcher;
 mod watcher;
 
 use cat_fsm::{CatFsm, CatState, FsmAction};
-use config::{ActionMode, AppConfig};
+use closer::CloseResult;
+use config::{sync_startup_registry, ActionMode, AppConfig};
+use hygiene::{register_snooze_hotkey, unregister_snooze_hotkey, SingleInstanceGuard, SnoozeTimer};
 use overlay::CatOverlay;
 use sprite::SpriteBank;
+use tray::{open_config_folder, TrayAction, TrayManager};
 use watcher::{spawn_watcher_thread, WatcherCommand, WatcherEvent};
 
 fn compute_scale(hwnd: HWND) -> u32 {
@@ -44,19 +47,43 @@ fn compute_scale(hwnd: HWND) -> u32 {
     }
 }
 
+fn toggle_snooze(
+    snooze: &mut SnoozeTimer,
+    overlay: &mut CatOverlay,
+    fsm: &mut CatFsm,
+    cmd_tx: &std::sync::mpsc::Sender<WatcherCommand>,
+) {
+    let now_snoozed = snooze.toggle();
+    let _ = cmd_tx.send(WatcherCommand::SetSnoozed(now_snoozed));
+    if now_snoozed {
+        overlay.start_snooze_timer(15 * 60 * 1000);
+        if fsm.state != CatState::Hidden {
+            fsm.transition_to(CatState::Hidden);
+            overlay.hide();
+        }
+        logger::log_info("Snooze enabled for 15 minutes");
+    } else {
+        overlay.stop_snooze_timer();
+        logger::log_info("Snooze disabled; patrolling resumed");
+    }
+}
+
 fn main() {
-    let _instance_guard = match hygiene::SingleInstanceGuard::acquire() {
+    let _instance_guard = match SingleInstanceGuard::acquire() {
         Some(g) => g,
         None => {
             // Second launch exits silently per system hygiene spec
             return;
         }
     };
+
     logger::init();
     println!("==================================================");
     println!("   Kiri (切り) — Pixel Cat Doomscroll Patrol");
     println!("==================================================");
-    let config = AppConfig::load_or_create();
+
+    let mut config = AppConfig::load_or_create();
+    println!("Config path: {}", AppConfig::config_path().display());
     println!("Target Rules:");
     for rule in &config.detector.target_rules {
         println!("  - {rule}");
@@ -78,7 +105,7 @@ fn main() {
     println!("Action mode: {:?}", config.action_mode);
     println!("--------------------------------------------------");
     println!("Watching foreground Chromium windows (0.0% idle CPU)...");
-    println!("Press Ctrl+C to terminate.\n");
+    println!("Global snooze hotkey: Ctrl+Shift+Alt+K | Tray menu ready.\n");
 
     let mut current_scale = 2;
     let mut sprite_bank = SpriteBank::new(current_scale);
@@ -91,6 +118,11 @@ fn main() {
         }
     };
 
+    let tray = TrayManager::new(overlay.hwnd);
+    if !register_snooze_hotkey(overlay.hwnd) {
+        logger::log_warn("Could not register Ctrl+Shift+Alt+K global hotkey (already in use)");
+    }
+
     let (cmd_tx, cmd_rx) = channel();
     let (event_tx, event_rx) = channel();
     let _watcher_handle = spawn_watcher_thread(
@@ -102,17 +134,76 @@ fn main() {
 
     let mut fsm = CatFsm::new(current_scale);
     fsm.allow_close_pinned = config.detector.allow_close_pinned;
+    let mut snooze = SnoozeTimer::default();
     let mut last_tick = Instant::now();
 
     // Pure Win32 GetMessageW event loop: blocks at 0.0% CPU while hidden,
-    // wakes immediately on WM_APP_WAKE, and runs 16ms WM_TIMER ticks only while visible.
+    // wakes on WM_APP_WAKE, tray interaction, hotkey, or 16ms active frame timer.
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
 
-            // 1. Drain any pending watcher telemetry events
+            // Handle global snooze hotkey (Ctrl+Shift+Alt+K)
+            if CatOverlay::take_hotkey_trigger() {
+                toggle_snooze(&mut snooze, &mut overlay, &mut fsm, &cmd_tx);
+            }
+
+            // Handle automatic snooze expiry after 15 minutes
+            if CatOverlay::take_snooze_expired() && !snooze.is_active() {
+                let _ = cmd_tx.send(WatcherCommand::SetSnoozed(false));
+                logger::log_info("15-minute snooze timer expired; resuming");
+            }
+
+            // Handle System Tray right/left click
+            if CatOverlay::take_tray_click() {
+                if let Some(action) = tray.show_context_menu(&config, snooze.remaining_mins()) {
+                    match action {
+                        TrayAction::ToggleSnooze => {
+                            toggle_snooze(&mut snooze, &mut overlay, &mut fsm, &cmd_tx);
+                        }
+                        TrayAction::SetActionMode(mode) => {
+                            config.action_mode = mode;
+                            let _ = config.save();
+                            logger::log_info(&format!("Action mode set to {:?}", mode));
+                        }
+                        TrayAction::SetTriggerPreset(preset) => {
+                            config.apply_preset(preset);
+                            let _ = config.save();
+                            let _ = cmd_tx.send(WatcherCommand::UpdateConfig(config.detector.clone()));
+                            logger::log_info(&format!("Trigger preset updated to {:?}", preset));
+                        }
+                        TrayAction::ToggleSound => {
+                            config.sound_enabled = !config.sound_enabled;
+                            let _ = config.save();
+                            logger::log_info(&format!("Sound enabled: {}", config.sound_enabled));
+                        }
+                        TrayAction::ToggleStartWithWindows => {
+                            let target = !config.start_with_windows;
+                            match sync_startup_registry(target) {
+                                Ok(()) => {
+                                    config.start_with_windows = target;
+                                    let _ = config.save();
+                                    logger::log_info(&format!("Start with Windows set to {target}"));
+                                }
+                                Err(e) => {
+                                    logger::log_warn(&format!("Startup registry sync failed: {e}"));
+                                }
+                            }
+                        }
+                        TrayAction::OpenConfigFolder => {
+                            open_config_folder(overlay.hwnd);
+                        }
+                        TrayAction::Quit => {
+                            logger::log_info("Quit selected from tray menu");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 1. Drain pending watcher telemetry events
             while let Ok(event) = event_rx.try_recv() {
                 match event {
                     WatcherEvent::Idle => {
@@ -144,6 +235,12 @@ fn main() {
                     WatcherEvent::SwatExecuted(result) => {
                         logger::log_info(&format!("Swat executed: {:?}", result));
                         println!(">>> [SWAT RESULT]: {:?}", result);
+                        if matches!(
+                            result,
+                            CloseResult::InvokedDirectly | CloseResult::SentCtrlWFallback
+                        ) {
+                            config.record_tab_cut();
+                        }
                     }
                 }
             }
@@ -194,7 +291,11 @@ fn main() {
                 }
             }
         }
+        PostQuitMessage(0);
     }
 
+    // Explicit clean teardown before exit so no ghost tray icon lingers
     let _ = cmd_tx.send(WatcherCommand::Stop);
+    unregister_snooze_hotkey(overlay.hwnd);
+    drop(tray);
 }
