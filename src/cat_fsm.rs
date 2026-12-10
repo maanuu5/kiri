@@ -228,8 +228,13 @@ impl CatFsm {
                 }
 
                 // Alt+Tab guard: if user switched to another application
+                // (ignore Kiri's own tray helper/menu and Windows taskbar/tray clicks)
                 let fg = unsafe { GetForegroundWindow() };
-                if fg != self.target_hwnd && self.state != CatState::Falling && self.state != CatState::ConfusedAbort {
+                if fg != self.target_hwnd
+                    && !crate::browser::is_tray_or_shell_foreground(fg)
+                    && self.state != CatState::Falling
+                    && self.state != CatState::ConfusedAbort
+                {
                     self.transition_to(CatState::Hidden);
                     return FsmAction::HideOverlay;
                 }

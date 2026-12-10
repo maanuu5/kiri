@@ -6,9 +6,11 @@ use uiautomation::core::UIAutomation;
 use uiautomation::types::Handle;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsIconic, IsWindow, PostMessageW,
+};
 
-use crate::browser::{get_foreground_browser_info, RelativeRect};
+use crate::browser::{get_foreground_browser_info, is_tray_or_shell_foreground, RelativeRect};
 use crate::closer::{execute_safe_tab_close, CloseResult};
 use crate::config::DetectorConfig;
 use crate::detector::{DetectorStatus, DoomscrollDetector};
@@ -257,15 +259,23 @@ pub fn spawn_watcher_thread(
                     }
                 }
             } else {
-                last_hwnd = None;
-                last_close_btn = None;
-                address_scanner.invalidate();
-                // Feed None to detector to trigger cooldown decay when away from browser
-                let _ = detector.update(None, Instant::now());
-                if !ui_is_idle {
-                    ui_is_idle = true;
-                    let _ = event_tx.send(WatcherEvent::Idle);
-                    post_wake();
+                let fg = unsafe { GetForegroundWindow() };
+                let interacting_with_tray = is_tray_or_shell_foreground(fg)
+                    && last_hwnd
+                        .map(|h| unsafe { IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() })
+                        .unwrap_or(false);
+
+                if !interacting_with_tray {
+                    last_hwnd = None;
+                    last_close_btn = None;
+                    address_scanner.invalidate();
+                    // Feed None to detector to trigger cooldown decay when away from browser
+                    let _ = detector.update(None, Instant::now());
+                    if !ui_is_idle {
+                        ui_is_idle = true;
+                        let _ = event_tx.send(WatcherEvent::Idle);
+                        post_wake();
+                    }
                 }
             }
 

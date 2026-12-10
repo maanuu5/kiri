@@ -12,9 +12,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostQuitMessage, RegisterClassExW,
     SetTimer, ShowWindow, UpdateLayeredWindow, HCURSOR, HICON, SW_HIDE, SW_SHOWNA, ULW_ALPHA,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_APP, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WINDOW_CLASS_NAME: &windows::core::PCWSTR = &w!("KiriCatOverlayWindowClass");
@@ -25,7 +24,6 @@ pub const SNOOZE_TIMER_ID: usize = 2;
 
 thread_local! {
     static FRAME_TICK_PENDING: Cell<bool> = const { Cell::new(false) };
-    static TRAY_CLICK_PENDING: Cell<bool> = const { Cell::new(false) };
     static HOTKEY_PENDING: Cell<bool> = const { Cell::new(false) };
     static SNOOZE_EXPIRED_PENDING: Cell<bool> = const { Cell::new(false) };
 }
@@ -193,10 +191,6 @@ impl CatOverlay {
         FRAME_TICK_PENDING.with(|f| f.replace(false))
     }
 
-    pub fn take_tray_click() -> bool {
-        TRAY_CLICK_PENDING.with(|f| f.replace(false))
-    }
-
     pub fn take_hotkey_trigger() -> bool {
         HOTKEY_PENDING.with(|f| f.replace(false))
     }
@@ -299,13 +293,6 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TIMER if wparam.0 == SNOOZE_TIMER_ID => {
             let _ = KillTimer(Some(hwnd), SNOOZE_TIMER_ID);
             SNOOZE_EXPIRED_PENDING.with(|f| f.set(true));
-            LRESULT(0)
-        }
-        WM_APP_TRAY => {
-            let sub = lparam.0 as u32;
-            if sub == WM_RBUTTONUP || sub == WM_LBUTTONUP || sub == WM_CONTEXTMENU {
-                TRAY_CLICK_PENDING.with(|f| f.set(true));
-            }
             LRESULT(0)
         }
         WM_HOTKEY => {

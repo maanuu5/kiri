@@ -120,7 +120,7 @@ fn main() {
         }
     };
 
-    let tray = TrayManager::new(overlay.hwnd);
+    let tray = TrayManager::new();
     if !register_snooze_hotkey(overlay.hwnd) {
         logger::log_warn("Could not register Ctrl+Shift+Alt+K global hotkey (already in use)");
     }
@@ -159,8 +159,19 @@ fn main() {
             }
 
             // Handle System Tray right/left click
-            if CatOverlay::take_tray_click() {
-                if let Some(action) = tray.show_context_menu(&config, snooze.remaining_mins()) {
+            if TrayManager::take_tray_click() {
+                let was_timer_active = overlay.timer_active;
+                overlay.stop_frame_timer();
+
+                let chosen = tray.show_context_menu(&config, snooze.remaining_mins());
+
+                // Reset tick delta and resume 60 FPS animation if still active
+                last_tick = Instant::now();
+                if was_timer_active && fsm.state != CatState::Hidden {
+                    overlay.start_frame_timer();
+                }
+
+                if let Some(action) = chosen {
                     match action {
                         TrayAction::ToggleSnooze => {
                             toggle_snooze(&mut snooze, &mut overlay, &mut fsm, &cmd_tx);

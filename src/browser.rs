@@ -7,7 +7,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsZoomed,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsZoomed,
 };
 
 /// Supported Chromium-based browser process names.
@@ -17,6 +18,7 @@ pub const SUPPORTED_BROWSERS: &[&str] = &[
     "brave.exe",
     "vivaldi.exe",
 ];
+
 
 /// Screen-space rectangle representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +158,37 @@ unsafe fn is_fullscreen_window(hwnd: HWND, win_rect: &RECT) -> bool {
             && win_rect.right >= mi.rcMonitor.right
             && win_rect.bottom >= mi.rcMonitor.bottom
     } else {
+        false
+    }
+}
+
+/// Returns true when the foreground window belongs to Kiri itself (e.g. tray menu)
+/// or the Windows taskbar/tray shell, so opening tray settings never hides the cat.
+pub fn is_tray_or_shell_foreground(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return true;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class_buf);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            return matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "#32768"
+            );
+        }
         false
     }
 }

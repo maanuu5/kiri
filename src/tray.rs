@@ -1,17 +1,20 @@
+use std::cell::Cell;
 use std::ptr::null_mut;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, HICON, HMENU, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, LoadIconW, PostMessageW, RegisterClassExW, SetForegroundWindow, TrackPopupMenu,
+    HCURSOR, HICON, HMENU, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON,
+    TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WNDCLASS_STYLES,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::config::{ActionMode, AppConfig, TriggerPreset};
@@ -19,6 +22,11 @@ use crate::logger::app_data_dir;
 use crate::overlay::WM_APP_TRAY;
 
 const TRAY_ICON_ID: u32 = 1;
+const TRAY_CLASS_NAME: PCWSTR = w!("KiriTrayHelperWindowClass");
+
+thread_local! {
+    static TRAY_CLICK_PENDING: Cell<bool> = const { Cell::new(false) };
+}
 
 const IDM_PAUSE_15M: u32 = 1001;
 const IDM_MODE_SWAT: u32 = 1002;
@@ -52,13 +60,14 @@ pub struct TrayManager {
 }
 
 impl TrayManager {
-    pub fn new(hwnd: HWND) -> Self {
+    pub fn new() -> Self {
+        let hwnd = create_tray_helper_window();
         let hicon = load_tray_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TRAY_ICON_ID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_APP_TRAY,
             hIcon: hicon,
             ..Default::default()
@@ -74,12 +83,20 @@ impl TrayManager {
             nid.szTip[nid.szTip.len() - 1] = 0;
         }
 
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
+        let added = if !hwnd.0.is_null() {
+            unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
+        } else {
+            false
+        };
         if !added {
             crate::logger::log_warn("Shell_NotifyIconW(NIM_ADD) returned false");
         }
 
         Self { hwnd, nid, added }
+    }
+
+    pub fn take_tray_click() -> bool {
+        TRAY_CLICK_PENDING.with(|f| f.replace(false))
     }
 
     /// Displays the context menu at the cursor position and returns the chosen action.
@@ -220,6 +237,8 @@ impl TrayManager {
                 None,
             );
 
+            // KB135788: flush message queue so clicking outside closes cleanly
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(hmenu);
 
             map_command_id(cmd.0 as u32)
@@ -235,7 +254,68 @@ impl Drop for TrayManager {
             }
             self.added = false;
         }
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
     }
+}
+
+fn create_tray_helper_window() -> HWND {
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return HWND(null_mut());
+        };
+        let wnd_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(tray_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance.into(),
+            hIcon: HICON(null_mut()),
+            hCursor: HCURSOR(null_mut()),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(null_mut()),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: TRAY_CLASS_NAME,
+            hIconSm: HICON(null_mut()),
+        };
+        let _ = RegisterClassExW(&wnd_class);
+
+        // Normal activatable hidden helper window (NO WS_EX_NOACTIVATE / WS_EX_TRANSPARENT)
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            TRAY_CLASS_NAME,
+            w!("Kiri Tray"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap_or(HWND(null_mut()))
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_APP_TRAY {
+        let sub = lparam.0 as u32;
+        if sub == WM_RBUTTONUP || sub == WM_LBUTTONUP {
+            TRAY_CLICK_PENDING.with(|f| f.set(true));
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 pub fn open_config_folder(hwnd: HWND) {
