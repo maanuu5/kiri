@@ -9,9 +9,9 @@ use crate::config::StrikeLevel;
 use crate::sprite::FacingDirection;
 use crate::watcher::BrowserTelemetry;
 
-/// Paw tip offset in unscaled 32x32 sprite coordinates (facing right).
+/// Paw tip & ground baseline offsets in unscaled 32x32 sprite coordinates (facing right).
 pub const PAW_OFFSET_X: f32 = 26.0;
-pub const PAW_OFFSET_Y: f32 = 22.0;
+pub const PAW_OFFSET_Y: f32 = 24.0;
 pub const SPRITE_CELL_SIZE: f32 = 32.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +110,13 @@ impl CatFsm {
         self.close_button_relative = telemetry.close_button_relative;
         self.is_maximized = telemetry.is_maximized;
         self.is_fullscreen = telemetry.is_fullscreen;
+
+        if !self.target_hwnd.0.is_null() {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(self.target_hwnd, &mut rect) }.is_ok() {
+                self.last_window_rect = rect;
+            }
+        }
 
         let strike = telemetry.detector.current_strike;
 
@@ -366,8 +373,8 @@ impl CatFsm {
                 let base_y = screen_strip_bottom - (PAW_OFFSET_Y * self.scale);
                 self.animator.pos_y = base_y.max(self.last_window_rect.top.max(0) as f32);
             } else {
-                // Windowed mode: perches comfortably on the tab bar top
-                self.animator.pos_y = screen_strip_top - scaled_h + (6.0 * self.scale);
+                // Windowed mode: feet sit flush on top of the tab bar
+                self.animator.pos_y = screen_strip_top - (PAW_OFFSET_Y * self.scale);
             }
         } else {
             // Fallback: top of browser window
