@@ -60,6 +60,18 @@ impl GestureRecognizer {
         }
     }
 
+    pub fn is_button_down(&self) -> bool {
+        self.button_down
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.is_dragging
+    }
+
+    pub fn down_pos(&self) -> (i32, i32) {
+        self.down_pos
+    }
+
     /// Processes a raw overlay mouse message at timestamp `now`.
     /// Pass `capture_hwnd` (`Some(overlay.hwnd)`) in live runtime; `None` in unit tests.
     pub fn process(

@@ -10,13 +10,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, LoadIconW, PostMessageW, RegisterClassExW, SetForegroundWindow, TrackPopupMenu,
-    HCURSOR, HICON, HMENU, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_POPUP,
+    FindWindowW, GetCursorPos, LoadIconW, PostMessageW, RegisterClassExW, SetForegroundWindow,
+    ShowWindow, TrackPopupMenu, HCURSOR, HICON, HMENU, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-use crate::config::AppConfig;
 use crate::logger::app_data_dir;
 use crate::overlay::WM_APP_TRAY;
 use crate::sprite::skins_dir;
@@ -34,21 +34,23 @@ thread_local! {
     static TRAY_CLICK_PENDING: Cell<Option<TrayClick>> = const { Cell::new(None) };
 }
 
-const IDM_OPEN_CONTROLS: u32 = 1001;
+const IDM_OPEN_SETTINGS: u32 = 1001;
 const IDM_SUMMON_CAT: u32 = 1002;
-const IDM_PAUSE_15M: u32 = 1003;
-const IDM_TOGGLE_STARTUP: u32 = 1004;
-const IDM_OPEN_FOLDER: u32 = 1005;
-const IDM_QUIT: u32 = 1006;
+const IDM_DROP_FISH: u32 = 1003;
+const IDM_LASER_MODE: u32 = 1004;
+const IDM_FOCUS_TOGGLE: u32 = 1005;
+const IDM_PAUSE_15M: u32 = 1006;
+const IDM_QUIT: u32 = 1007;
 
 /// User action chosen from the minimal right-click system tray menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
-    OpenControls,
+    OpenSettingsApp,
     SummonCat,
+    DropFishTreat,
+    StartLaserMode,
+    ToggleFocusGuard,
     ToggleSnooze,
-    ToggleStartWithWindows,
-    OpenConfigFolder,
     Quit,
 }
 
@@ -100,20 +102,28 @@ impl TrayManager {
         TRAY_CLICK_PENDING.with(|f| f.take())
     }
 
-    /// Minimal native right-click menu (`Open Controls`, `Summon Cat`, Pause, Startup, Folder, `Quit`).
+    /// Minimal native right-click menu; customization lives in the separate `kiri-settings` Windows app.
     pub fn show_context_menu(
         &self,
-        config: &AppConfig,
         snooze_remaining_mins: Option<u64>,
+        focus_active: bool,
     ) -> Option<TrayAction> {
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
                 return None;
             };
 
-            append_item(hmenu, IDM_OPEN_CONTROLS as usize, "Open Controls", MF_STRING);
-            append_item(hmenu, IDM_SUMMON_CAT as usize, "Summon Cat", MF_STRING);
+            append_item(hmenu, IDM_OPEN_SETTINGS as usize, "Open Kiri Settings...", MF_STRING);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(hmenu, IDM_SUMMON_CAT as usize, "Summon Cat", MF_STRING);
+            append_item(hmenu, IDM_DROP_FISH as usize, "Drop Fish Treat", MF_STRING);
+            append_item(hmenu, IDM_LASER_MODE as usize, "Laser Mode (30s)", MF_STRING);
+            append_item(
+                hmenu,
+                IDM_FOCUS_TOGGLE as usize,
+                if focus_active { "Stop Focus Guard" } else { "Start Focus Guard (25m)" },
+                MF_STRING | if focus_active { MF_CHECKED } else { MF_UNCHECKED },
+            );
 
             let pause_label = match snooze_remaining_mins {
                 Some(m) => format!("Paused ({m}m left) — Resume"),
@@ -130,18 +140,6 @@ impl TrayManager {
                         MF_UNCHECKED
                     },
             );
-            append_item(
-                hmenu,
-                IDM_TOGGLE_STARTUP as usize,
-                "Start with Windows",
-                MF_STRING
-                    | if config.start_with_windows {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
-            );
-            append_item(hmenu, IDM_OPEN_FOLDER as usize, "Open Config & Logs Folder", MF_STRING);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(hmenu, IDM_QUIT as usize, "Quit", MF_STRING);
 
@@ -262,6 +260,29 @@ pub fn open_config_folder(hwnd: HWND) {
     }
 }
 
+/// Launches or focuses the standalone `kiri-settings.exe` Windows customization app.
+pub fn open_settings_app() {
+    unsafe {
+        if let Ok(existing) = FindWindowW(w!("KiriSettingsAppClass"), PCWSTR::null()) {
+            if !existing.0.is_null() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+                return;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let settings_exe = dir.join("kiri-settings.exe");
+            if settings_exe.exists() {
+                let _ = std::process::Command::new(settings_exe).spawn();
+                return;
+            }
+        }
+    }
+    let _ = std::process::Command::new("kiri-settings.exe").spawn();
+}
+
 pub fn open_skins_folder(hwnd: HWND) {
     let dir = skins_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -307,11 +328,12 @@ fn append_item(
 
 fn map_command_id(id: u32) -> Option<TrayAction> {
     match id {
-        IDM_OPEN_CONTROLS => Some(TrayAction::OpenControls),
+        IDM_OPEN_SETTINGS => Some(TrayAction::OpenSettingsApp),
         IDM_SUMMON_CAT => Some(TrayAction::SummonCat),
+        IDM_DROP_FISH => Some(TrayAction::DropFishTreat),
+        IDM_LASER_MODE => Some(TrayAction::StartLaserMode),
+        IDM_FOCUS_TOGGLE => Some(TrayAction::ToggleFocusGuard),
         IDM_PAUSE_15M => Some(TrayAction::ToggleSnooze),
-        IDM_TOGGLE_STARTUP => Some(TrayAction::ToggleStartWithWindows),
-        IDM_OPEN_FOLDER => Some(TrayAction::OpenConfigFolder),
         IDM_QUIT => Some(TrayAction::Quit),
         _ => None,
     }
@@ -323,8 +345,10 @@ mod tests {
 
     #[test]
     fn test_tray_command_mapping() {
-        assert_eq!(map_command_id(IDM_OPEN_CONTROLS), Some(TrayAction::OpenControls));
+        assert_eq!(map_command_id(IDM_OPEN_SETTINGS), Some(TrayAction::OpenSettingsApp));
         assert_eq!(map_command_id(IDM_SUMMON_CAT), Some(TrayAction::SummonCat));
+        assert_eq!(map_command_id(IDM_DROP_FISH), Some(TrayAction::DropFishTreat));
+        assert_eq!(map_command_id(IDM_LASER_MODE), Some(TrayAction::StartLaserMode));
         assert_eq!(map_command_id(IDM_PAUSE_15M), Some(TrayAction::ToggleSnooze));
         assert_eq!(map_command_id(IDM_QUIT), Some(TrayAction::Quit));
         assert_eq!(map_command_id(0), None);

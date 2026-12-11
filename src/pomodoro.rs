@@ -142,7 +142,8 @@ impl FishTreatOverlay {
     pub fn spawn_on_taskbar(&mut self, x: i32, taskbar_bottom_y: i32, scale: u32) {
         let px_scale = (scale / 2).clamp(1, 3);
         let (w, h, bgra) = render_fish_treat_bitmap(px_scale);
-        let draw_y = taskbar_bottom_y - h as i32 - 2;
+        // Row 9 in 14x10 bitmap is empty margin, so `9 * px_scale` rests fish flush on taskbar edge
+        let draw_y = taskbar_bottom_y - (9 * px_scale as i32);
         self.x = x;
         self.y = draw_y;
         self.upload_bgra(x, draw_y, w as i32, h as i32, &bgra);

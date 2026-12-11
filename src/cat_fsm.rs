@@ -21,6 +21,8 @@ use crate::watcher::BrowserTelemetry;
 /// Paw tip & ground baseline offsets in unscaled 32x32 sprite coordinates (facing right).
 pub const PAW_OFFSET_X: f32 = 26.0;
 pub const PAW_OFFSET_Y: f32 = 24.0;
+/// Visual feet + 1px dark outline reach row index 24 (bottom edge at 25.0).
+pub const FEET_BOTTOM_Y: f32 = 25.0;
 pub const SPRITE_CELL_SIZE: f32 = 32.0;
 const WORK_AREA_MARGIN_UNSCALED: f32 = 4.0;
 /// Window drag speed threshold (px/sec) above which the cat falls off the tab bar.
@@ -439,7 +441,8 @@ impl CatFsm {
                 self.align_to_taskbar_floor();
                 if let Some(target_x) = self.treat_target_x {
                     self.animator.play(AnimationClip::Walk);
-                    let arrived = self.animator.steer_horizontal(target_x, dt);
+                    let desired_x = target_x - (SPRITE_CELL_SIZE * self.scale) * 0.45;
+                    let arrived = self.animator.steer_horizontal(desired_x, dt);
                     self.animator.update(dt);
                     if arrived {
                         self.treat_target_x = None;
@@ -651,33 +654,34 @@ impl CatFsm {
         Self::query_primary_work_area()
     }
 
-    /// Queries the work-area bottom (`rcWork.bottom - sprite_height`) of whichever monitor
-    /// currently contains Kiri so her feet sit visibly above the taskbar.
+    /// Queries the work-area bottom (`rcWork.bottom - FEET_BOTTOM_Y * scale`) of whichever monitor
+    /// currently contains Kiri so her paws rest flush on the Windows taskbar edge.
     fn monitor_floor_y(&self) -> f32 {
         let work = Self::query_work_area_for_point(
             self.animator.pos_x.round() as i32,
             self.animator.pos_y.round() as i32,
         );
-        let sprite_h = SPRITE_CELL_SIZE * self.scale;
-        (work.bottom as f32 - sprite_h).max(work.top as f32)
+        let feet_h = FEET_BOTTOM_Y * self.scale;
+        (work.bottom as f32 - feet_h).max(work.top as f32)
     }
 
-    /// Pure coordinate clamper keeping a `sprite_size x sprite_size` window strictly inside `work`.
+    /// Pure coordinate clamper keeping Kiri's visual body strictly inside `work`.
     pub fn clamp_point_to_rect(
         x: f32,
         y: f32,
-        sprite_size: f32,
+        sprite_w: f32,
+        feet_h: f32,
         margin: f32,
         work: RECT,
         clamp_x: bool,
     ) -> (f32, f32) {
         let min_y = work.top as f32;
-        let max_y = (work.bottom as f32 - sprite_size).max(min_y);
+        let max_y = (work.bottom as f32 - feet_h).max(min_y);
         let clamped_y = y.clamp(min_y, max_y);
 
         let clamped_x = if clamp_x {
-            let min_x = (work.left as f32 + margin).min(work.right as f32 - sprite_size);
-            let max_x = (work.right as f32 - sprite_size - margin).max(min_x);
+            let min_x = (work.left as f32 + margin).min(work.right as f32 - sprite_w);
+            let max_x = (work.right as f32 - sprite_w - margin).max(min_x);
             x.clamp(min_x, max_x)
         } else {
             x
@@ -687,16 +691,18 @@ impl CatFsm {
 
     /// Clamps Kiri's position inside the active monitor's `rcWork` bounds.
     pub fn clamp_to_work_area(&mut self, clamp_x: bool) {
-        let sprite_size = SPRITE_CELL_SIZE * self.scale;
-        let cx = (self.animator.pos_x + sprite_size * 0.5).round() as i32;
-        let cy = (self.animator.pos_y + sprite_size * 0.5).round() as i32;
+        let sprite_w = SPRITE_CELL_SIZE * self.scale;
+        let feet_h = FEET_BOTTOM_Y * self.scale;
+        let cx = (self.animator.pos_x + sprite_w * 0.5).round() as i32;
+        let cy = (self.animator.pos_y + feet_h * 0.5).round() as i32;
         let work = Self::query_work_area_for_point(cx, cy);
         let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
 
         let (nx, ny) = Self::clamp_point_to_rect(
             self.animator.pos_x,
             self.animator.pos_y,
-            sprite_size,
+            sprite_w,
+            feet_h,
             margin,
             work,
             clamp_x,
@@ -767,7 +773,7 @@ impl CatFsm {
             self.last_window_rect.top.max(work.top) as f32
         };
 
-        let max_y = (work.bottom as f32 - scaled_h).max(work.top as f32);
+        let max_y = (work.bottom as f32 - (FEET_BOTTOM_Y * self.scale)).max(work.top as f32);
         self.animator.pos_y = raw_y.clamp(work.top as f32, max_y);
     }
 
@@ -941,10 +947,11 @@ impl CatFsm {
         let work = Self::query_primary_work_area();
         let sprite_size = SPRITE_CELL_SIZE * self.scale;
         let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+        let feet_h = FEET_BOTTOM_Y * self.scale;
         self.target_hwnd = HWND::default();
         self.animator.pos_x =
             (work.right as f32 - sprite_size - 16.0 * self.scale).max(work.left as f32 + margin);
-        self.animator.pos_y = (work.bottom as f32 - sprite_size).max(work.top as f32);
+        self.animator.pos_y = (work.bottom as f32 - feet_h).max(work.top as f32);
         self.animator.facing = FacingDirection::Left;
         self.transition_to(CatState::HomeBase);
         self.clamp_to_work_area(true);
@@ -1125,15 +1132,16 @@ impl CatFsm {
             return;
         }
         let sprite_size = SPRITE_CELL_SIZE * self.scale;
+        let feet_h = FEET_BOTTOM_Y * self.scale;
         let cat_center_x = self.animator.pos_x + sprite_size * 0.5;
-        let cat_bottom_y = self.animator.pos_y + sprite_size;
+        let cat_bottom_y = self.animator.pos_y + feet_h;
 
         if let Some(rect) = browser_rect {
             let work = Self::query_work_area_for_point(
                 (rect.left + rect.right) / 2,
                 (rect.top + rect.bottom) / 2,
             );
-            let ledge_y = (rect.top as f32 - sprite_size).max(work.top as f32);
+            let ledge_y = (rect.top as f32 - feet_h).max(work.top as f32);
             let within_x = cat_center_x >= rect.left as f32 && cat_center_x <= rect.right as f32;
             let above_or_near_ledge = cat_bottom_y <= (rect.top as f32 + 48.0 * self.scale);
             if within_x && above_or_near_ledge {
@@ -1387,12 +1395,12 @@ mod tests {
             right: 1920,
             bottom: 1032,
         };
-        // Large 4x sprite = 128px, margin = 16px
-        let (x, y) = CatFsm::clamp_point_to_rect(2500.0, 1080.0, 128.0, 16.0, work, true);
+        // Large 4x sprite: width=128, feet_h=100, margin=16
+        let (x, y) = CatFsm::clamp_point_to_rect(2500.0, 1080.0, 128.0, 100.0, 16.0, work, true);
         assert_eq!(x, 1920.0 - 128.0 - 16.0);
-        assert_eq!(y, 1032.0 - 128.0);
+        assert_eq!(y, 1032.0 - 100.0);
 
-        let (x2, y2) = CatFsm::clamp_point_to_rect(-32000.0, -50.0, 128.0, 16.0, work, true);
+        let (x2, y2) = CatFsm::clamp_point_to_rect(-32000.0, -50.0, 128.0, 100.0, 16.0, work, true);
         assert_eq!(x2, 16.0);
         assert_eq!(y2, 0.0);
     }

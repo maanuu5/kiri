@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use windows::core::w;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -11,16 +11,22 @@ pub const SNOOZE_HOTKEY_ID: i32 = 1;
 const DEFAULT_SNOOZE_DURATION: Duration = Duration::from_secs(15 * 60);
 
 /// Holds the Win32 named mutex (`Local\Kiri_SingleInstance_Mutex`) so only
-/// a single Kiri instance runs at any time.
+/// a single instance runs at any time.
 pub struct SingleInstanceGuard {
     handle: HANDLE,
 }
 
 impl SingleInstanceGuard {
-    /// Attempts to acquire the named mutex. Returns `None` if another instance is already running.
+    /// Attempts to acquire the main Kiri named mutex.
     pub fn acquire() -> Option<Self> {
+        Self::acquire_named("Local\\Kiri_SingleInstance_Mutex")
+    }
+
+    /// Attempts to acquire a caller-specified named mutex.
+    pub fn acquire_named(mutex_name: &str) -> Option<Self> {
+        let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
-            match CreateMutexW(None, true, w!("Local\\Kiri_SingleInstance_Mutex")) {
+            match CreateMutexW(None, true, PCWSTR(wide.as_ptr())) {
                 Ok(handle) => {
                     if GetLastError() == ERROR_ALREADY_EXISTS {
                         let _ = CloseHandle(handle);

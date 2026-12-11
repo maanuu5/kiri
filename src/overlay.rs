@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
     LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
@@ -26,6 +26,7 @@ const WINDOW_CLASS_NAME: &windows::core::PCWSTR = &w!("KiriCatOverlayWindowClass
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_POPOVER_CMD: u32 = WM_APP + 3;
+pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 10;
 pub const FRAME_TIMER_ID: usize = 1;
 pub const SNOOZE_TIMER_ID: usize = 2;
 const ALPHA_HIT_THRESHOLD: u8 = 0;
@@ -76,6 +77,7 @@ thread_local! {
     static SNOOZE_EXPIRED_PENDING: Cell<bool> = const { Cell::new(false) };
     static HIT_TEST_STATE: RefCell<HitTestState> = RefCell::new(HitTestState::default());
     static MOUSE_EVENTS: RefCell<Vec<OverlayMouseMsg>> = const { RefCell::new(Vec::new()) };
+    static RELOAD_COMMANDS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Win32 layered, topmost overlay window with pixel-perfect WM_NCHITTEST alpha hit-testing
@@ -368,6 +370,24 @@ impl CatOverlay {
         MOUSE_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
     }
 
+    pub fn drain_reload_commands() -> Vec<usize> {
+        RELOAD_COMMANDS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    }
+
+    /// Queries the OS directly for physical cursor coordinates and left mouse button state.
+    /// Used while dragging so pointer tracking never drops when the cursor moves rapidly over other apps.
+    pub fn query_pointer_state() -> Option<(i32, i32, bool)> {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let held = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                Some((pt.x, pt.y, held))
+            } else {
+                None
+            }
+        }
+    }
+
     /// Re-allocates the underlying DIB section when DPI scale changes.
     pub fn resize(&mut self, new_width: i32, new_height: i32) {
         if self.width == new_width && self.height == new_height {
@@ -530,6 +550,10 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_APP_WAKE => LRESULT(0),
+        WM_APP_RELOAD_CONFIG => {
+            RELOAD_COMMANDS.with(|q| q.borrow_mut().push(wparam.0));
+            LRESULT(0)
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)

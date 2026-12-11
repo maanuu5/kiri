@@ -2,8 +2,21 @@
 name = "kiri"
 version = "0.1.0"
 edition = "2021"
+default-run = "kiri"
 authors = ["Manu <manu.crumbled@gmail.com>"]
 description = "A lightweight Windows desktop app that cuts doomscrolling tabs with a pixel cat"
+
+[lib]
+name = "kiri"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kiri"
+path = "src/main.rs"
+
+[[bin]]
+name = "kiri-settings"
+path = "src/bin/kiri_settings.rs"
 
 [dependencies]
 windows = { version = "0.62", features = [
