@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{ActionMode, AppConfig, TriggerPreset};
 use crate::logger::app_data_dir;
 use crate::overlay::WM_APP_TRAY;
+use crate::sprite::{list_custom_skins, skins_dir, SpritePalette};
 
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CLASS_NAME: PCWSTR = w!("KiriTrayHelperWindowClass");
@@ -38,11 +39,34 @@ const IDM_TOGGLE_SOUND: u32 = 1007;
 const IDM_TOGGLE_STARTUP: u32 = 1008;
 const IDM_OPEN_FOLDER: u32 = 1009;
 const IDM_QUIT: u32 = 1010;
+const IDM_HOME_BASE: u32 = 1011;
+const IDM_LASER_MODE: u32 = 1012;
+const IDM_DROP_FISH: u32 = 1013;
+const IDM_FOCUS_25M: u32 = 1014;
+const IDM_FOCUS_50M: u32 = 1015;
+const IDM_FOCUS_STOP: u32 = 1016;
+const IDM_PALETTE_VOID: u32 = 1020;
+const IDM_PALETTE_TABBY: u32 = 1021;
+const IDM_PALETTE_TUXEDO: u32 = 1022;
+const IDM_PALETTE_CALICO: u32 = 1023;
+const IDM_PALETTE_SAKURA: u32 = 1024;
+const IDM_SKIN_DEFAULT: u32 = 1030;
+const IDM_SKIN_OPEN_DIR: u32 = 1031;
+const IDM_SKIN_CUSTOM_BASE: u32 = 1100;
 
 /// User action chosen from the system tray popup menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleSnooze,
+    ToggleHomeBase,
+    StartLaserMode,
+    DropFishTreat,
+    StartFocus25m,
+    StartDeepWork50m,
+    StopFocusGuard,
+    SetPalette(SpritePalette),
+    SetSkin(String),
+    OpenSkinsFolder,
     SetActionMode(ActionMode),
     SetTriggerPreset(TriggerPreset),
     ToggleSound,
@@ -104,6 +128,7 @@ impl TrayManager {
         &self,
         config: &AppConfig,
         snooze_remaining_mins: Option<u64>,
+        focus_status: Option<&str>,
     ) -> Option<TrayAction> {
         unsafe {
             let Ok(hmenu) = CreatePopupMenu() else {
@@ -114,6 +139,9 @@ impl TrayManager {
             let mins_saved = tabs_today * 4;
             let header_text = format!("Tabs Cut Today: {tabs_today} (~{mins_saved}m saved)");
             append_item(hmenu, 0, &header_text, MF_GRAYED);
+            if let Some(focus) = focus_status {
+                append_item(hmenu, 0, focus, MF_GRAYED);
+            }
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             let pause_label = match snooze_remaining_mins {
@@ -126,6 +154,36 @@ impl TrayManager {
                 MF_UNCHECKED
             };
             append_item(hmenu, IDM_PAUSE_15M as usize, &pause_label, MF_STRING | pause_flag);
+
+            // Companion interactive controls
+            append_item(
+                hmenu,
+                IDM_HOME_BASE as usize,
+                "Home Base on Taskbar",
+                MF_STRING
+                    | if config.companion.taskbar_home_base {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+            );
+            append_item(hmenu, IDM_LASER_MODE as usize, "Laser Mode (30s)", MF_STRING);
+            append_item(hmenu, IDM_DROP_FISH as usize, "Drop Fish Treat", MF_STRING);
+
+            // Focus Guard (Pomodoro) submenu
+            if let Ok(focus_sub) = CreatePopupMenu() {
+                append_item(focus_sub, IDM_FOCUS_25M as usize, "Start 25m Focus", MF_STRING);
+                append_item(focus_sub, IDM_FOCUS_50M as usize, "Start 50m Deep Work", MF_STRING);
+                let stop_flags = if focus_status.is_some() {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                };
+                append_item(focus_sub, IDM_FOCUS_STOP as usize, "Stop Focus", stop_flags);
+                append_submenu(hmenu, focus_sub, "Focus Guard");
+            }
+
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             // Mode submenu
             if let Ok(mode_sub) = CreatePopupMenu() {
@@ -193,6 +251,56 @@ impl TrayManager {
                 append_submenu(hmenu, limit_sub, "Trigger Limit");
             }
 
+            // Palettes submenu
+            let current_palette = SpritePalette::from_name(&config.companion.palette);
+            if let Ok(pal_sub) = CreatePopupMenu() {
+                let palettes = [
+                    (IDM_PALETTE_VOID, SpritePalette::Void),
+                    (IDM_PALETTE_TABBY, SpritePalette::Tabby),
+                    (IDM_PALETTE_TUXEDO, SpritePalette::Tuxedo),
+                    (IDM_PALETTE_CALICO, SpritePalette::Calico),
+                    (IDM_PALETTE_SAKURA, SpritePalette::Sakura),
+                ];
+                for (id, pal) in palettes {
+                    append_item(
+                        pal_sub,
+                        id as usize,
+                        pal.display_name(),
+                        MF_STRING
+                            | if current_palette == pal {
+                                MF_CHECKED
+                            } else {
+                                MF_UNCHECKED
+                            },
+                    );
+                }
+                append_submenu(hmenu, pal_sub, "Palettes");
+            }
+
+            // Custom Skins submenu
+            let custom_skins = list_custom_skins();
+            if let Ok(skin_sub) = CreatePopupMenu() {
+                let is_default = config.companion.active_skin.eq_ignore_ascii_case("default");
+                append_item(
+                    skin_sub,
+                    IDM_SKIN_DEFAULT as usize,
+                    "Default Kitty",
+                    MF_STRING | if is_default { MF_CHECKED } else { MF_UNCHECKED },
+                );
+                for (idx, skin_name) in custom_skins.iter().enumerate() {
+                    let checked = config.companion.active_skin == *skin_name;
+                    append_item(
+                        skin_sub,
+                        (IDM_SKIN_CUSTOM_BASE as usize) + idx,
+                        skin_name,
+                        MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                    );
+                }
+                let _ = AppendMenuW(skin_sub, MF_SEPARATOR, 0, PCWSTR::null());
+                append_item(skin_sub, IDM_SKIN_OPEN_DIR as usize, "Open Skins Folder", MF_STRING);
+                append_submenu(hmenu, skin_sub, "Skins");
+            }
+
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             append_item(
@@ -241,7 +349,7 @@ impl TrayManager {
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(hmenu);
 
-            map_command_id(cmd.0 as u32)
+            map_command_id(cmd.0 as u32, &custom_skins)
         }
     }
 }
@@ -338,6 +446,23 @@ pub fn open_config_folder(hwnd: HWND) {
     }
 }
 
+pub fn open_skins_folder(hwnd: HWND) {
+    let dir = skins_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path_str = dir.to_string_lossy();
+    let wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn load_tray_icon() -> HICON {
     unsafe {
         if let Ok(inst) = GetModuleHandleW(None) {
@@ -371,9 +496,28 @@ fn append_submenu(parent: HMENU, sub: HMENU, label: &str) {
     }
 }
 
-fn map_command_id(id: u32) -> Option<TrayAction> {
+fn map_command_id(id: u32, custom_skins: &[String]) -> Option<TrayAction> {
+    if id >= IDM_SKIN_CUSTOM_BASE {
+        let idx = (id - IDM_SKIN_CUSTOM_BASE) as usize;
+        if let Some(name) = custom_skins.get(idx) {
+            return Some(TrayAction::SetSkin(name.clone()));
+        }
+    }
     match id {
         IDM_PAUSE_15M => Some(TrayAction::ToggleSnooze),
+        IDM_HOME_BASE => Some(TrayAction::ToggleHomeBase),
+        IDM_LASER_MODE => Some(TrayAction::StartLaserMode),
+        IDM_DROP_FISH => Some(TrayAction::DropFishTreat),
+        IDM_FOCUS_25M => Some(TrayAction::StartFocus25m),
+        IDM_FOCUS_50M => Some(TrayAction::StartDeepWork50m),
+        IDM_FOCUS_STOP => Some(TrayAction::StopFocusGuard),
+        IDM_PALETTE_VOID => Some(TrayAction::SetPalette(SpritePalette::Void)),
+        IDM_PALETTE_TABBY => Some(TrayAction::SetPalette(SpritePalette::Tabby)),
+        IDM_PALETTE_TUXEDO => Some(TrayAction::SetPalette(SpritePalette::Tuxedo)),
+        IDM_PALETTE_CALICO => Some(TrayAction::SetPalette(SpritePalette::Calico)),
+        IDM_PALETTE_SAKURA => Some(TrayAction::SetPalette(SpritePalette::Sakura)),
+        IDM_SKIN_DEFAULT => Some(TrayAction::SetSkin("default".to_string())),
+        IDM_SKIN_OPEN_DIR => Some(TrayAction::OpenSkinsFolder),
         IDM_MODE_SWAT => Some(TrayAction::SetActionMode(ActionMode::Swat)),
         IDM_MODE_NUDGE => Some(TrayAction::SetActionMode(ActionMode::NudgeOnly)),
         IDM_LIMIT_STRICT => Some(TrayAction::SetTriggerPreset(TriggerPreset::Strict)),
@@ -393,16 +537,26 @@ mod tests {
 
     #[test]
     fn test_tray_command_mapping() {
-        assert_eq!(map_command_id(IDM_PAUSE_15M), Some(TrayAction::ToggleSnooze));
+        let skins = vec!["mochi.png".to_string(), "calico.png".to_string()];
+        assert_eq!(map_command_id(IDM_PAUSE_15M, &skins), Some(TrayAction::ToggleSnooze));
+        assert_eq!(map_command_id(IDM_HOME_BASE, &skins), Some(TrayAction::ToggleHomeBase));
         assert_eq!(
-            map_command_id(IDM_MODE_NUDGE),
+            map_command_id(IDM_PALETTE_SAKURA, &skins),
+            Some(TrayAction::SetPalette(SpritePalette::Sakura))
+        );
+        assert_eq!(
+            map_command_id(IDM_SKIN_CUSTOM_BASE + 1, &skins),
+            Some(TrayAction::SetSkin("calico.png".to_string()))
+        );
+        assert_eq!(
+            map_command_id(IDM_MODE_NUDGE, &skins),
             Some(TrayAction::SetActionMode(ActionMode::NudgeOnly))
         );
         assert_eq!(
-            map_command_id(IDM_LIMIT_CHILL),
+            map_command_id(IDM_LIMIT_CHILL, &skins),
             Some(TrayAction::SetTriggerPreset(TriggerPreset::Chill))
         );
-        assert_eq!(map_command_id(IDM_QUIT), Some(TrayAction::Quit));
-        assert_eq!(map_command_id(0), None);
+        assert_eq!(map_command_id(IDM_QUIT, &skins), Some(TrayAction::Quit));
+        assert_eq!(map_command_id(0, &skins), None);
     }
 }

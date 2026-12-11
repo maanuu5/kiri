@@ -28,6 +28,10 @@ pub enum WatcherCommand {
     UpdateConfig(DetectorConfig),
     /// Pause or resume detection (15-minute snooze toggle).
     SetSnoozed(bool),
+    /// Pause monitoring briefly after user accepted a Mercy Bribe.
+    GrantMercy(u64),
+    /// Toggle Pomodoro Focus Guard zero-tolerance thresholds (1s / 1 swipe).
+    SetPomodoroGuard(bool),
     /// Request clean shutdown of the watcher thread.
     Stop,
 }
@@ -97,6 +101,7 @@ pub fn spawn_watcher_thread(
         };
 
         let mut address_scanner = AddressBarScanner::new();
+        let mut base_config = config.clone();
         let mut detector = DoomscrollDetector::new(config);
 
         let mut last_hwnd: Option<HWND> = None;
@@ -105,7 +110,23 @@ pub fn spawn_watcher_thread(
         let mut last_url_matching = false;
         let mut last_swat_time: Option<Instant> = None;
         let mut snoozed = false;
+        let mut pomodoro_guard = false;
+        let mut mercy_until: Option<Instant> = None;
         let mut ui_is_idle = true;
+
+        let effective_config = |cfg: &DetectorConfig, strict: bool| -> DetectorConfig {
+            if !strict {
+                return cfg.clone();
+            }
+            let mut c = cfg.clone();
+            c.strike_1_swipes = 1;
+            c.strike_2_swipes = 1;
+            c.strike_3_swipes = 1;
+            c.strike_1_secs = 0.0;
+            c.strike_2_secs = 0.0;
+            c.strike_3_secs = 1.0;
+            c
+        };
 
         loop {
             // Check for incoming commands
@@ -116,7 +137,8 @@ pub fn spawn_watcher_thread(
                         return;
                     }
                     WatcherCommand::UpdateConfig(new_cfg) => {
-                        detector = DoomscrollDetector::new(new_cfg);
+                        base_config = new_cfg;
+                        detector = DoomscrollDetector::new(effective_config(&base_config, pomodoro_guard));
                         ui_is_idle = false;
                     }
                     WatcherCommand::SetSnoozed(paused) => {
@@ -131,6 +153,21 @@ pub fn spawn_watcher_thread(
                                 post_wake();
                             }
                         }
+                    }
+                    WatcherCommand::GrantMercy(secs) => {
+                        mercy_until = Some(Instant::now() + Duration::from_secs(secs));
+                        detector.reset();
+                        last_close_btn = None;
+                        last_url_matching = false;
+                        if !ui_is_idle {
+                            ui_is_idle = true;
+                            let _ = event_tx.send(WatcherEvent::Idle);
+                            post_wake();
+                        }
+                    }
+                    WatcherCommand::SetPomodoroGuard(active) => {
+                        pomodoro_guard = active;
+                        detector = DoomscrollDetector::new(effective_config(&base_config, pomodoro_guard));
                     }
                     WatcherCommand::ExecuteSwat => {
                         let now = Instant::now();
@@ -163,7 +200,13 @@ pub fn spawn_watcher_thread(
 
             let start_tick = Instant::now();
 
-            if snoozed {
+            if let Some(until) = mercy_until {
+                if start_tick >= until {
+                    mercy_until = None;
+                }
+            }
+
+            if snoozed || mercy_until.is_some() {
                 thread::sleep(Duration::from_millis(400));
                 continue;
             }
