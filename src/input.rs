@@ -22,6 +22,8 @@ pub enum GestureEvent {
     DragMove { screen_x: i32, screen_y: i32 },
     /// User released Kiri after dragging.
     Drop { screen_x: i32, screen_y: i32 },
+    /// Right-click on Kiri overlay to toggle Quick Control Popover.
+    ContextMenu { screen_x: i32, screen_y: i32 },
 }
 
 /// Stateful gesture recognizer separating Poke, Petting, and Drag-and-Drop
@@ -74,7 +76,16 @@ impl GestureRecognizer {
                 self.down_pos = (screen_x, screen_y);
                 self.down_at = Some(now);
                 self.is_dragging = false;
+                crate::logger::log_debug(&format!(
+                    "mouse down on cat at ({screen_x}, {screen_y})"
+                ));
                 None
+            }
+            OverlayMouseMsg::RightUp { screen_x, screen_y } => {
+                crate::logger::log_debug(&format!(
+                    "right-click context menu on cat at ({screen_x}, {screen_y})"
+                ));
+                Some(GestureEvent::ContextMenu { screen_x, screen_y })
             }
             OverlayMouseMsg::Move { screen_x, screen_y } => {
                 if self.button_down {
@@ -85,6 +96,9 @@ impl GestureRecognizer {
                     let dy = (screen_y - self.down_pos.1).abs();
                     if !self.is_dragging && (dx > DRAG_THRESHOLD_PX || dy > DRAG_THRESHOLD_PX) {
                         self.is_dragging = true;
+                        crate::logger::log_debug(&format!(
+                            "drag threshold exceeded ({dx}, {dy}) -> DragMove at ({screen_x}, {screen_y})"
+                        ));
                         if let Some(hwnd) = capture_hwnd {
                             unsafe {
                                 let _ = SetCapture(hwnd);
@@ -152,6 +166,9 @@ impl GestureRecognizer {
                             let _ = ReleaseCapture();
                         }
                     }
+                    crate::logger::log_debug(&format!(
+                        "drag dropped at ({screen_x}, {screen_y})"
+                    ));
                     return Some(GestureEvent::Drop { screen_x, screen_y });
                 }
 

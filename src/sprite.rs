@@ -233,9 +233,9 @@ impl SpriteBank {
 
         for frame_idx in 0..available_frames {
             let src_x_offset = frame_idx * FRAME_WIDTH;
-            let mut bgra_right = vec![0u8; scaled_width * scaled_height * 4];
-            let mut bgra_left = vec![0u8; scaled_width * scaled_height * 4];
+            let mut grid = [[0u8; 4]; FRAME_WIDTH * FRAME_HEIGHT];
 
+            // 1. Decode & palette-remap into unscaled 32x32 RGBA grid
             for sy in 0..FRAME_HEIGHT {
                 for sx in 0..FRAME_WIDTH {
                     let sheet_x = src_x_offset + sx;
@@ -243,7 +243,6 @@ impl SpriteBank {
                     if pixel_idx + 3 >= raw_rgba.len() {
                         continue;
                     }
-
                     let (rr, gg, bb, aa) = palette.remap_rgba(
                         raw_rgba[pixel_idx],
                         raw_rgba[pixel_idx + 1],
@@ -252,16 +251,71 @@ impl SpriteBank {
                         sy,
                         sx,
                     );
+                    grid[sy * FRAME_WIDTH + sx] = [rr, gg, bb, aa];
+                }
+            }
 
-                    let r = rr as u32;
-                    let g = gg as u32;
-                    let b = bb as u32;
-                    let a = aa as u32;
+            // 2. Add crisp 1px dark outline (#17121f) around opaque sprite pixels
+            let base_grid = grid;
+            for sy in 0..FRAME_HEIGHT {
+                for sx in 0..FRAME_WIDTH {
+                    if base_grid[sy * FRAME_WIDTH + sx][3] != 0 {
+                        continue;
+                    }
+                    let has_opaque_neighbor = (sx > 0 && base_grid[sy * FRAME_WIDTH + sx - 1][3] >= 128)
+                        || (sx + 1 < FRAME_WIDTH && base_grid[sy * FRAME_WIDTH + sx + 1][3] >= 128)
+                        || (sy > 0 && base_grid[(sy - 1) * FRAME_WIDTH + sx][3] >= 128)
+                        || (sy + 1 < FRAME_HEIGHT && base_grid[(sy + 1) * FRAME_WIDTH + sx][3] >= 128);
+                    if has_opaque_neighbor {
+                        grid[sy * FRAME_WIDTH + sx] = [0x17, 0x12, 0x1F, 255];
+                    }
+                }
+            }
 
-                    let premult_b = ((b * a) / 255) as u8;
-                    let premult_g = ((g * a) / 255) as u8;
-                    let premult_r = ((r * a) / 255) as u8;
-                    let premult_a = a as u8;
+            // 3. Find tight sprite bounding box so interior gaps get alpha = 1 for easy grabbing
+            let mut min_x = FRAME_WIDTH;
+            let mut min_y = FRAME_HEIGHT;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            for sy in 0..FRAME_HEIGHT {
+                for sx in 0..FRAME_WIDTH {
+                    if grid[sy * FRAME_WIDTH + sx][3] > 0 {
+                        min_x = min_x.min(sx);
+                        min_y = min_y.min(sy);
+                        max_x = max_x.max(sx);
+                        max_y = max_y.max(sy);
+                    }
+                }
+            }
+
+            let mut bgra_right = vec![0u8; scaled_width * scaled_height * 4];
+            let mut bgra_left = vec![0u8; scaled_width * scaled_height * 4];
+
+            for sy in 0..FRAME_HEIGHT {
+                for sx in 0..FRAME_WIDTH {
+                    let px = grid[sy * FRAME_WIDTH + sx];
+                    let (premult_b, premult_g, premult_r, premult_a) = if px[3] > 0 {
+                        let r = px[0] as u32;
+                        let g = px[1] as u32;
+                        let b = px[2] as u32;
+                        let a = px[3] as u32;
+                        (
+                            ((b * a) / 255) as u8,
+                            ((g * a) / 255) as u8,
+                            ((r * a) / 255) as u8,
+                            a as u8,
+                        )
+                    } else if min_x <= max_x
+                        && sx >= min_x
+                        && sx <= max_x
+                        && sy >= min_y
+                        && sy <= max_y
+                    {
+                        // Invisible hit-catch pixel (alpha = 1) inside tight sprite body bounds
+                        (0, 0, 0, 1)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
 
                     for dy in 0..scale as usize {
                         for dx in 0..scale as usize {

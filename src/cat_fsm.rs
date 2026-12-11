@@ -3,15 +3,17 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow,
-    SystemParametersInfoW, SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetForegroundWindow, SystemParametersInfoW, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::animator::{AnimationClip, Animator};
-use crate::browser::RelativeRect;
+use crate::browser::{get_valid_window_rect, RelativeRect};
 use crate::config::StrikeLevel;
+use crate::logger::log_debug;
 use crate::sprite::FacingDirection;
 use crate::uia_tab::TabStripOrientation;
 use crate::watcher::BrowserTelemetry;
@@ -20,6 +22,7 @@ use crate::watcher::BrowserTelemetry;
 pub const PAW_OFFSET_X: f32 = 26.0;
 pub const PAW_OFFSET_Y: f32 = 24.0;
 pub const SPRITE_CELL_SIZE: f32 = 32.0;
+const WORK_AREA_MARGIN_UNSCALED: f32 = 4.0;
 /// Window drag speed threshold (px/sec) above which the cat falls off the tab bar.
 const RAPID_DRAG_SPEED_PX_PER_SEC: f32 = 900.0;
 
@@ -187,9 +190,27 @@ impl CatFsm {
         self.is_pinned = telemetry.is_pinned;
 
         if !self.target_hwnd.0.is_null() {
-            let mut rect = RECT::default();
-            if unsafe { GetWindowRect(self.target_hwnd, &mut rect) }.is_ok() {
+            if let Some(rect) = get_valid_window_rect(self.target_hwnd) {
                 self.last_window_rect = rect;
+            } else {
+                // Target browser is minimized, cloaked, invisible, or offscreen sentinel
+                self.target_hwnd = HWND::default();
+                self.is_fullscreen = false;
+                if matches!(
+                    self.state,
+                    CatState::Peeking
+                        | CatState::Patrolling
+                        | CatState::Alert
+                        | CatState::WalkingToTarget
+                        | CatState::SwatSequence
+                ) {
+                    if self.taskbar_home_base {
+                        self.enter_home_base();
+                    } else {
+                        self.transition_to(CatState::Hidden);
+                    }
+                }
+                return;
             }
         }
 
@@ -273,34 +294,21 @@ impl CatFsm {
 
         // 1. Live window & focus verification (only while perched on a browser window)
         if is_browser_perched && !self.target_hwnd.0.is_null() {
-            if unsafe { !IsWindow(Some(self.target_hwnd)).as_bool() } {
-                // Browser window closed
-                self.anchored_to_browser = false;
-                self.start_falling();
-            } else if unsafe { IsIconic(self.target_hwnd).as_bool() } {
-                // Browser minimized
-                self.anchored_to_browser = false;
-                self.start_falling();
-            } else {
-                // Live window bounds tracking at 60 FPS
-                let mut rect = RECT::default();
-                let ok = unsafe { GetWindowRect(self.target_hwnd, &mut rect) };
-                if ok.is_ok() {
-                    let dx = (rect.left - self.last_window_rect.left) as f32;
-                    let dy = (rect.top - self.last_window_rect.top) as f32;
-                    let has_prev = self.last_window_rect.right > self.last_window_rect.left;
-                    self.last_window_rect = rect;
+            if let Some(rect) = get_valid_window_rect(self.target_hwnd) {
+                let dx = (rect.left - self.last_window_rect.left) as f32;
+                let dy = (rect.top - self.last_window_rect.top) as f32;
+                let has_prev = self.last_window_rect.right > self.last_window_rect.left;
+                self.last_window_rect = rect;
 
-                    if has_prev && self.state != CatState::Falling {
-                        let speed = (dx * dx + dy * dy).sqrt() / dt.max(0.001);
-                        if speed > RAPID_DRAG_SPEED_PX_PER_SEC {
-                            // Violent window drag shakes the cat off the ledge
-                            self.anchored_to_browser = false;
-                            self.start_falling();
-                        } else {
-                            // Glue horizontally to gentle window drags without lag
-                            self.animator.pos_x += dx;
-                        }
+                if has_prev && self.state != CatState::Falling {
+                    let speed = (dx * dx + dy * dy).sqrt() / dt.max(0.001);
+                    if speed > RAPID_DRAG_SPEED_PX_PER_SEC {
+                        // Violent window drag shakes the cat off the ledge
+                        self.anchored_to_browser = false;
+                        self.start_falling();
+                    } else {
+                        // Glue horizontally to gentle window drags without lag
+                        self.animator.pos_x += dx;
                     }
                 }
 
@@ -320,6 +328,11 @@ impl CatFsm {
                     self.transition_to(CatState::Hidden);
                     return FsmAction::HideOverlay;
                 }
+            } else {
+                // Browser window closed, minimized, cloaked, or off-screen
+                self.anchored_to_browser = false;
+                self.target_hwnd = HWND::default();
+                self.start_falling();
             }
         }
 
@@ -609,28 +622,98 @@ impl CatFsm {
                 }
                 action
             }
+        };
+
+        // Enforce strict active-monitor rcWork containment across states so Kiri never vanishes
+        // off-screen or dips below the Windows taskbar.
+        if !matches!(self.state, CatState::Hidden) {
+            let clamp_x = !matches!(self.state, CatState::SmugExit | CatState::ConfusedAbort);
+            self.clamp_to_work_area(clamp_x);
         }
+        action
     }
 
-    /// Queries the work-area bottom of whichever monitor currently contains the cat
-    /// (supports multi-monitor DPI and negative screen coordinates).
-    fn monitor_floor_y(&self) -> f32 {
+    /// Queries the `rcWork` desktop rectangle (excluding taskbars) for the monitor containing `(x, y)`.
+    pub fn query_work_area_for_point(x: i32, y: i32) -> RECT {
         unsafe {
-            let pt = POINT {
-                x: self.animator.pos_x.round() as i32,
-                y: self.animator.pos_y.round() as i32,
-            };
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            if GetMonitorInfoW(hmon, &mut info).as_bool() {
-                return info.rcWork.bottom as f32 - (PAW_OFFSET_Y * self.scale);
+            if GetMonitorInfoW(hmon, &mut info).as_bool()
+                && info.rcWork.right > info.rcWork.left
+                && info.rcWork.bottom > info.rcWork.top
+            {
+                return info.rcWork;
             }
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            (screen_h - 40) as f32 - (PAW_OFFSET_Y * self.scale)
         }
+        Self::query_primary_work_area()
+    }
+
+    /// Queries the work-area bottom (`rcWork.bottom - sprite_height`) of whichever monitor
+    /// currently contains Kiri so her feet sit visibly above the taskbar.
+    fn monitor_floor_y(&self) -> f32 {
+        let work = Self::query_work_area_for_point(
+            self.animator.pos_x.round() as i32,
+            self.animator.pos_y.round() as i32,
+        );
+        let sprite_h = SPRITE_CELL_SIZE * self.scale;
+        (work.bottom as f32 - sprite_h).max(work.top as f32)
+    }
+
+    /// Pure coordinate clamper keeping a `sprite_size x sprite_size` window strictly inside `work`.
+    pub fn clamp_point_to_rect(
+        x: f32,
+        y: f32,
+        sprite_size: f32,
+        margin: f32,
+        work: RECT,
+        clamp_x: bool,
+    ) -> (f32, f32) {
+        let min_y = work.top as f32;
+        let max_y = (work.bottom as f32 - sprite_size).max(min_y);
+        let clamped_y = y.clamp(min_y, max_y);
+
+        let clamped_x = if clamp_x {
+            let min_x = (work.left as f32 + margin).min(work.right as f32 - sprite_size);
+            let max_x = (work.right as f32 - sprite_size - margin).max(min_x);
+            x.clamp(min_x, max_x)
+        } else {
+            x
+        };
+        (clamped_x, clamped_y)
+    }
+
+    /// Clamps Kiri's position inside the active monitor's `rcWork` bounds.
+    pub fn clamp_to_work_area(&mut self, clamp_x: bool) {
+        let sprite_size = SPRITE_CELL_SIZE * self.scale;
+        let cx = (self.animator.pos_x + sprite_size * 0.5).round() as i32;
+        let cy = (self.animator.pos_y + sprite_size * 0.5).round() as i32;
+        let work = Self::query_work_area_for_point(cx, cy);
+        let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+
+        let (nx, ny) = Self::clamp_point_to_rect(
+            self.animator.pos_x,
+            self.animator.pos_y,
+            sprite_size,
+            margin,
+            work,
+            clamp_x,
+        );
+        if (nx - self.animator.pos_x).abs() > 0.5 || (ny - self.animator.pos_y).abs() > 0.5 {
+            log_debug(&format!(
+                "clamped pos ({:.1},{:.1}) -> ({nx:.1},{ny:.1}) inside rcWork [{},{}..{},{}]",
+                self.animator.pos_x,
+                self.animator.pos_y,
+                work.left,
+                work.top,
+                work.right,
+                work.bottom
+            ));
+        }
+        self.animator.pos_x = nx;
+        self.animator.pos_y = ny;
     }
 
     /// Computes the exact screen X coordinate where the cat window must be placed
@@ -653,37 +736,39 @@ impl CatFsm {
         }
     }
 
-    /// Aligns Y coordinate and perching ledge with the browser tab bar.
+    /// Aligns Y coordinate and perching ledge with the browser tab bar, clamped within active `rcWork`.
     pub fn align_to_tab_bar_ledge(&mut self) {
         let scaled_h = SPRITE_CELL_SIZE * self.scale;
+        let work = Self::query_work_area_for_point(
+            (self.last_window_rect.left + self.last_window_rect.right) / 2,
+            self.last_window_rect.top,
+        );
 
-        if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
+        let raw_y = if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
             // Vertical Tabs Guard (Edge/Brave/Vivaldi): perch along top toolbar edge
-            if self.is_maximized || (self.last_window_rect.top as f32) < scaled_h {
-                self.animator.pos_y = self.last_window_rect.top.max(0) as f32;
+            if self.is_maximized || (self.last_window_rect.top as f32) < work.top as f32 + scaled_h {
+                self.last_window_rect.top.max(work.top) as f32
             } else {
-                self.animator.pos_y = (self.last_window_rect.top as f32) - (PAW_OFFSET_Y * self.scale);
+                (self.last_window_rect.top as f32) - (PAW_OFFSET_Y * self.scale)
             }
-            return;
-        }
-
-        if let Some(strip) = self.tab_strip_relative {
+        } else if let Some(strip) = self.tab_strip_relative {
             let screen_strip_top = (self.last_window_rect.top + strip.rel_y) as f32;
             let screen_strip_bottom = screen_strip_top + strip.height as f32;
 
-            if self.is_maximized || screen_strip_top < scaled_h {
+            if self.is_maximized || screen_strip_top < (work.top as f32 + scaled_h) {
                 // Maximized window: perches along the tab-bar/address-bar divider
-                // Clamped to >= 0 so cat is 100% visible on top of screen
                 let base_y = screen_strip_bottom - (PAW_OFFSET_Y * self.scale);
-                self.animator.pos_y = base_y.max(self.last_window_rect.top.max(0) as f32);
+                base_y.max(self.last_window_rect.top.max(work.top) as f32)
             } else {
                 // Windowed mode: feet sit flush on top of the tab bar
-                self.animator.pos_y = screen_strip_top - (PAW_OFFSET_Y * self.scale);
+                screen_strip_top - (PAW_OFFSET_Y * self.scale)
             }
         } else {
-            // Fallback: top of browser window
-            self.animator.pos_y = self.last_window_rect.top.max(0) as f32;
-        }
+            self.last_window_rect.top.max(work.top) as f32
+        };
+
+        let max_y = (work.bottom as f32 - scaled_h).max(work.top as f32);
+        self.animator.pos_y = raw_y.clamp(work.top as f32, max_y);
     }
 
     fn update_patrol(&mut self, dt: f32) {
@@ -809,8 +894,21 @@ impl CatFsm {
         }
     }
 
-    /// Queries the primary desktop work area (excludes the Windows taskbar) via SPI_GETWORKAREA.
+    /// Queries the primary monitor work area (excludes the Windows taskbar) via MonitorFromPoint/SPI_GETWORKAREA.
     pub fn query_primary_work_area() -> RECT {
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool()
+                && info.rcWork.right > info.rcWork.left
+                && info.rcWork.bottom > info.rcWork.top
+            {
+                return info.rcWork;
+            }
+        }
         let mut rect = RECT::default();
         let ok = unsafe {
             SystemParametersInfoW(
@@ -823,37 +921,90 @@ impl CatFsm {
         if ok.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
             rect
         } else {
-            let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720);
             RECT {
                 left: 0,
                 top: 0,
                 right: 1280,
-                bottom: screen_h - 48,
+                bottom: 672,
             }
         }
     }
 
-    /// Aligns Y so Kiri sits flush above the taskbar on her current monitor.
+    /// Aligns Y so Kiri sits flush above the taskbar on her current monitor (`rcWork.bottom - sprite_height`).
     pub fn align_to_taskbar_floor(&mut self) {
         self.animator.pos_y = self.monitor_floor_y();
+        self.clamp_to_work_area(true);
     }
 
     /// Places Kiri on the Windows taskbar near the system tray (Home Base mode).
     pub fn enter_home_base(&mut self) {
         let work = Self::query_primary_work_area();
-        let sprite_w = SPRITE_CELL_SIZE * self.scale;
+        let sprite_size = SPRITE_CELL_SIZE * self.scale;
+        let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
         self.target_hwnd = HWND::default();
-        self.animator.pos_x = (work.right as f32 - sprite_w - 16.0 * self.scale).max(work.left as f32 + 20.0);
-        self.animator.pos_y = work.bottom as f32 - (PAW_OFFSET_Y * self.scale);
+        self.animator.pos_x =
+            (work.right as f32 - sprite_size - 16.0 * self.scale).max(work.left as f32 + margin);
+        self.animator.pos_y = (work.bottom as f32 - sprite_size).max(work.top as f32);
         self.animator.facing = FacingDirection::Left;
         self.transition_to(CatState::HomeBase);
+        self.clamp_to_work_area(true);
+        log_debug(&format!(
+            "enter_home_base at ({:.1},{:.1}) rcWork [{},{}..{},{}] scale={}",
+            self.animator.pos_x,
+            self.animator.pos_y,
+            work.left,
+            work.top,
+            work.right,
+            work.bottom,
+            self.scale
+        ));
+    }
+
+    /// Teleports Kiri cleanly into the visible bottom-right corner above the taskbar and waves.
+    pub fn summon_to_taskbar(&mut self) {
+        self.enter_home_base();
+        self.greet_timer = 1.2;
+        self.transition_to(CatState::Greeting);
+        self.animator.play(AnimationClip::Wave);
+    }
+
+    /// Dynamically updates sprite scale and keeps Kiri strictly inside `rcWork`.
+    pub fn set_scale(&mut self, new_scale: u32) {
+        let new_scale_f = new_scale.clamp(1, 6) as f32;
+        let old_floor = self.monitor_floor_y();
+        let was_on_floor = (self.animator.pos_y - old_floor).abs() <= 4.0 * self.scale;
+
+        self.scale = new_scale_f;
+        self.animator.scale = new_scale_f;
+        self.animator.max_walk_speed = 120.0 * new_scale_f;
+        self.animator.arrival_radius = 28.0 * new_scale_f;
+        self.gravity = 1200.0 * new_scale_f;
+        self.drag_offset_x = 16.0 * new_scale_f;
+        self.drag_offset_y = 16.0 * new_scale_f;
+
+        if was_on_floor
+            || matches!(
+                self.state,
+                CatState::HomeBase | CatState::Napping | CatState::Stretching | CatState::LaserChase
+            )
+        {
+            self.align_to_taskbar_floor();
+        } else {
+            self.clamp_to_work_area(true);
+        }
     }
 
     fn update_home_base(&mut self, dt: f32) {
         self.align_to_taskbar_floor();
-        let work = Self::query_primary_work_area();
-        let min_x = (work.left + 20) as f32;
-        let max_x = ((work.right as f32) - (SPRITE_CELL_SIZE * self.scale) - 16.0 * self.scale).max(min_x + 40.0);
+        let work = Self::query_work_area_for_point(
+            self.animator.pos_x.round() as i32,
+            self.animator.pos_y.round() as i32,
+        );
+        let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+        let min_x = (work.left as f32 + margin).min(work.right as f32 - SPRITE_CELL_SIZE * self.scale);
+        let max_x = ((work.right as f32) - (SPRITE_CELL_SIZE * self.scale) - 16.0 * self.scale)
+            .max(min_x + 40.0)
+            .min(work.right as f32 - SPRITE_CELL_SIZE * self.scale - margin);
 
         if let Some(target_x) = self.home_patrol_target_x {
             self.animator.play(AnimationClip::Walk);
@@ -949,7 +1100,7 @@ impl CatFsm {
         self.transition_to(CatState::Dragging);
     }
 
-    /// Moves dangling Kiri while dragged by the user cursor.
+    /// Moves dangling Kiri while dragged by the user cursor (clamped to monitor `rcWork`).
     pub fn drag_to(&mut self, cursor_x: i32, cursor_y: i32) {
         if self.state != CatState::Dragging {
             return;
@@ -965,6 +1116,7 @@ impl CatFsm {
         }
         self.animator.pos_x = next_x;
         self.animator.pos_y = cursor_y as f32 - self.drag_offset_y;
+        self.clamp_to_work_area(true);
     }
 
     /// Releases Kiri from drag, optionally landing on top of a visible browser window.
@@ -972,13 +1124,18 @@ impl CatFsm {
         if self.state != CatState::Dragging {
             return;
         }
-        let cat_center_x = self.animator.pos_x + (SPRITE_CELL_SIZE * self.scale) * 0.5;
-        let cat_paw_y = self.animator.pos_y + (PAW_OFFSET_Y * self.scale);
+        let sprite_size = SPRITE_CELL_SIZE * self.scale;
+        let cat_center_x = self.animator.pos_x + sprite_size * 0.5;
+        let cat_bottom_y = self.animator.pos_y + sprite_size;
 
         if let Some(rect) = browser_rect {
-            let ledge_y = (rect.top as f32 - (PAW_OFFSET_Y * self.scale)).max(rect.top.max(0) as f32);
+            let work = Self::query_work_area_for_point(
+                (rect.left + rect.right) / 2,
+                (rect.top + rect.bottom) / 2,
+            );
+            let ledge_y = (rect.top as f32 - sprite_size).max(work.top as f32);
             let within_x = cat_center_x >= rect.left as f32 && cat_center_x <= rect.right as f32;
-            let above_or_near_ledge = cat_paw_y <= (rect.top as f32 + 48.0 * self.scale);
+            let above_or_near_ledge = cat_bottom_y <= (rect.top as f32 + 48.0 * self.scale);
             if within_x && above_or_near_ledge {
                 self.target_hwnd = browser_hwnd;
                 self.last_window_rect = rect;
@@ -1069,7 +1226,7 @@ mod tests {
         assert_eq!(fsm.state, CatState::Hidden);
 
         let mut telemetry = BrowserTelemetry {
-            hwnd: 0x1234,
+            hwnd: 0,
             process_name: "chrome.exe".to_string(),
             current_url: None,
             normalized_url: Some("youtube.com/shorts/test".to_string()),
@@ -1220,5 +1377,23 @@ mod tests {
         assert_eq!(fsm.state, CatState::Falling);
         assert!(fsm.drop_target_on_browser);
         assert!(fsm.drop_target_y.is_some());
+    }
+
+    #[test]
+    fn test_clamp_within_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        // Large 4x sprite = 128px, margin = 16px
+        let (x, y) = CatFsm::clamp_point_to_rect(2500.0, 1080.0, 128.0, 16.0, work, true);
+        assert_eq!(x, 1920.0 - 128.0 - 16.0);
+        assert_eq!(y, 1032.0 - 128.0);
+
+        let (x2, y2) = CatFsm::clamp_point_to_rect(-32000.0, -50.0, 128.0, 16.0, work, true);
+        assert_eq!(x2, 16.0);
+        assert_eq!(y2, 0.0);
     }
 }

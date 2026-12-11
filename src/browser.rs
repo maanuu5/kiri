@@ -1,14 +1,19 @@
 use std::path::Path;
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsZoomed,
+    IsWindow, IsWindowVisible, IsZoomed,
 };
 
 /// Supported Chromium-based browser process names.
@@ -120,10 +125,9 @@ pub fn get_foreground_browser_info() -> Option<BrowserWindowInfo> {
             return None;
         }
 
-        let mut win_rect = RECT::default();
-        if GetWindowRect(hwnd, &mut win_rect).is_err() {
+        let Some(win_rect) = get_valid_window_rect(hwnd) else {
             return None;
-        }
+        };
         let window_rect = WindowRect::from_win32(win_rect);
         let is_maximized = IsZoomed(hwnd).as_bool();
 
@@ -137,6 +141,61 @@ pub fn get_foreground_browser_info() -> Option<BrowserWindowInfo> {
             is_maximized,
             is_fullscreen,
         })
+    }
+}
+
+/// Validates that `hwnd` exists, is visible, not minimized, not DWM-cloaked, and
+/// has sane on-screen dimensions (rejecting Windows `-32000` minimized sentinels).
+pub fn get_valid_window_rect(hwnd: HWND) -> Option<RECT> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+        {
+            return None;
+        }
+
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 16 || h <= 16 || rect.left <= -25000 || rect.top <= -25000 {
+            return None;
+        }
+        Some(rect)
+    }
+}
+
+/// Uses `SHQueryUserNotificationState` to detect fullscreen videos, D3D games, or presentation mode.
+pub fn is_system_fullscreen_or_game() -> bool {
+    unsafe {
+        match SHQueryUserNotificationState() {
+            Ok(state) => {
+                state == QUNS_BUSY
+                    || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || state == QUNS_PRESENTATION_MODE
+                    || state == QUNS_APP
+            }
+            Err(_) => false,
+        }
     }
 }
 

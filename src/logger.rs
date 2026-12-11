@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static LOGGER: OnceLock<Mutex<RollingLogger>> = OnceLock::new();
+static DEBUG_LOGGING: AtomicBool = AtomicBool::new(cfg!(debug_assertions));
 
 struct RollingLogger {
     path: PathBuf,
@@ -93,6 +95,16 @@ pub fn init() {
     }));
 
     log_info("Kiri logger initialized");
+}
+
+pub fn set_debug_enabled(enabled: bool) {
+    DEBUG_LOGGING.store(enabled, Ordering::Relaxed);
+}
+
+pub fn log_debug(msg: &str) {
+    if DEBUG_LOGGING.load(Ordering::Relaxed) {
+        write_entry("DEBUG", msg);
+    }
 }
 
 pub fn log_info(msg: &str) {

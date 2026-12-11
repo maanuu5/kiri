@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::mpsc::channel;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -22,6 +22,7 @@ mod input;
 mod logger;
 mod overlay;
 mod pomodoro;
+mod popover;
 mod sprite;
 mod system_monitor;
 mod tray;
@@ -38,22 +39,22 @@ use hygiene::{register_snooze_hotkey, unregister_snooze_hotkey, SingleInstanceGu
 use input::{GestureEvent, GestureRecognizer};
 use overlay::CatOverlay;
 use pomodoro::{FishTreatOverlay, PomodoroGuard, PomodoroTick};
-use sprite::{SpriteBank, SpritePalette};
+use popover::{PopoverCommand, PopoverSnapshot, QuickPopover};
+use sprite::{list_custom_skins, SpriteBank, SpritePalette};
 use system_monitor::{SystemAlert, SystemMonitor};
-use tray::{open_config_folder, open_skins_folder, TrayAction, TrayManager};
+use tray::{open_config_folder, open_skins_folder, TrayAction, TrayClick, TrayManager};
 use watcher::{spawn_watcher_thread, WatcherCommand, WatcherEvent};
 
-fn compute_scale(hwnd: HWND) -> u32 {
+fn effective_scale(user_scale: u32, hwnd: HWND) -> u32 {
+    let base = user_scale.clamp(2, 5);
     if hwnd.0.is_null() {
-        return 2;
+        return base;
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi >= 192 {
-        4
-    } else if dpi >= 144 {
-        3
+        (base + 1).min(6)
     } else {
-        2
+        base
     }
 }
 
@@ -114,11 +115,7 @@ fn pick_poke_quote(quotes: &[String], quote_idx: &mut usize) -> String {
     quotes[idx].clone()
 }
 
-fn spawn_taskbar_treat(
-    treat: &mut Option<FishTreatOverlay>,
-    fsm: &mut CatFsm,
-    scale: u32,
-) {
+fn spawn_taskbar_treat(treat: &mut Option<FishTreatOverlay>, fsm: &mut CatFsm, scale: u32) {
     let work = CatFsm::query_primary_work_area();
     let treat_x = work.left + ((work.right - work.left) / 2);
     if let Some(t) = treat.as_mut() {
@@ -127,42 +124,86 @@ fn spawn_taskbar_treat(
     fsm.chase_treat(treat_x as f32);
 }
 
+fn render_current_frame(overlay: &mut CatOverlay, sprite_bank: &SpriteBank, fsm: &CatFsm) {
+    if fsm.state == CatState::Hidden {
+        return;
+    }
+    let pixels = sprite_bank.get_frame(fsm.animator.frame_index, fsm.animator.facing);
+    let (screen_x, screen_y) = fsm.animator.screen_coords();
+    overlay.update_frame(screen_x, screen_y, pixels);
+}
+
+fn apply_live_scale(
+    desired_scale: u32,
+    current_scale: &mut u32,
+    palette: SpritePalette,
+    skin_name: &str,
+    sprite_bank: &mut SpriteBank,
+    overlay: &mut CatOverlay,
+    fsm: &mut CatFsm,
+) {
+    let clamped = desired_scale.clamp(2, 6);
+    if *current_scale == clamped {
+        return;
+    }
+    *current_scale = clamped;
+    *sprite_bank = SpriteBank::load(*current_scale, palette, skin_name);
+    overlay.resize(sprite_bank.width(), sprite_bank.height());
+    fsm.set_scale(*current_scale);
+    if fsm.state != CatState::Hidden && overlay.is_visible {
+        render_current_frame(overlay, sprite_bank, fsm);
+        overlay.reassert_topmost();
+    }
+}
+
+fn summon_cat(
+    fsm: &mut CatFsm,
+    overlay: &mut CatOverlay,
+    sprite_bank: &SpriteBank,
+    bubble: &mut Option<SpeechBubbleOverlay>,
+    current_scale: u32,
+    snooze: &mut SnoozeTimer,
+    cmd_tx: &std::sync::mpsc::Sender<WatcherCommand>,
+) {
+    if snooze.is_active() {
+        snooze.toggle();
+        overlay.stop_snooze_timer();
+        let _ = cmd_tx.send(WatcherCommand::SetSnoozed(false));
+    }
+    fsm.summon_to_taskbar();
+    overlay.set_click_through(false);
+    overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
+    overlay.show();
+    render_current_frame(overlay, sprite_bank, fsm);
+    overlay.reassert_topmost();
+    overlay.start_frame_timer();
+    show_bubble(bubble, fsm, current_scale, "Meow!", 2.0);
+}
+
 fn main() {
     let _instance_guard = match SingleInstanceGuard::acquire() {
         Some(g) => g,
-        None => {
-            // Second launch exits silently per system hygiene spec
-            return;
-        }
+        None => return,
     };
 
     logger::init();
-    println!("==================================================");
-    println!("   Kiri (切り) — Interactive Companion & Patrol");
-    println!("==================================================");
-
     let mut config = AppConfig::load_or_create();
-    println!("Config path: {}", AppConfig::config_path().display());
-    println!("Target Rules:");
-    for rule in &config.detector.target_rules {
-        println!("  - {rule}");
-    }
-    println!();
+    logger::set_debug_enabled(config.companion.debug_logging);
 
-    let mut current_scale = compute_scale(HWND::default());
+    let mut current_scale = effective_scale(config.companion.scale, HWND::default());
     let mut palette = SpritePalette::from_name(&config.companion.palette);
     let mut sprite_bank = SpriteBank::load(current_scale, palette, &config.companion.active_skin);
     let mut overlay = match CatOverlay::new(sprite_bank.width(), sprite_bank.height()) {
         Ok(ov) => ov,
         Err(e) => {
             logger::log_error(&format!("Failed to initialize transparent layered overlay: {e}"));
-            eprintln!("Failed to initialize transparent layered overlay: {e}");
             return;
         }
     };
 
     let mut bubble = SpeechBubbleOverlay::new().ok();
     let mut treat = FishTreatOverlay::new().ok();
+    let popover = QuickPopover::new(overlay.hwnd);
 
     let tray = TrayManager::new();
     if !register_snooze_hotkey(overlay.hwnd) {
@@ -189,21 +230,19 @@ fn main() {
     let mut pomodoro = PomodoroGuard::new();
     let mut snooze = SnoozeTimer::default();
     let mut last_tick = Instant::now();
+    let mut last_topmost_assert = Instant::now();
+    let mut hidden_for_fullscreen = false;
     let mut quote_idx: usize = 0;
 
     if config.companion.taskbar_home_base {
         fsm.enter_home_base();
         overlay.set_click_through(false);
         overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
-        let pixels = sprite_bank.get_frame(fsm.animator.frame_index, fsm.animator.facing);
-        let (sx, sy) = fsm.animator.screen_coords();
         overlay.show();
-        overlay.update_frame(sx, sy, pixels);
+        render_current_frame(&mut overlay, &sprite_bank, &fsm);
         overlay.start_frame_timer();
     }
 
-    // Pure Win32 GetMessageW event loop: blocks cleanly at 0% idle / 1-2 FPS HomeBase,
-    // wakes on WM_APP_WAKE, mouse gestures, tray clicks, hotkey, or adaptive timer.
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -212,7 +251,7 @@ fn main() {
 
             let now = Instant::now();
 
-            // 1. Handle direct companion mouse gestures (Poke, Pet, Drag, Drop)
+            // 1. Handle direct companion mouse gestures (Poke, Pet, Drag, Drop, Right-Click)
             for mouse_msg in CatOverlay::drain_mouse_events() {
                 if let Some(ev) = gestures.process(
                     mouse_msg,
@@ -225,7 +264,8 @@ fn main() {
                         GestureEvent::Poke => {
                             fsm.trigger_poke();
                             audio::play_meow(config.sound_enabled);
-                            let quote = pick_poke_quote(&config.companion.custom_quotes, &mut quote_idx);
+                            let quote =
+                                pick_poke_quote(&config.companion.custom_quotes, &mut quote_idx);
                             show_bubble(&mut bubble, &fsm, current_scale, &quote, 2.5);
                             overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
                         }
@@ -257,6 +297,7 @@ fn main() {
                             } else {
                                 fsm.drag_to(screen_x, screen_y);
                             }
+                            render_current_frame(&mut overlay, &sprite_bank, &fsm);
                         }
                         GestureEvent::Drop { .. } => {
                             if let Some(info) = browser::get_foreground_browser_info() {
@@ -272,6 +313,21 @@ fn main() {
                             }
                             overlay.set_frame_interval_ms(16);
                         }
+                        GestureEvent::ContextMenu { screen_x, screen_y } => {
+                            if popover.is_visible() {
+                                popover.hide();
+                            } else {
+                                popover.show_at(
+                                    screen_x,
+                                    screen_y,
+                                    PopoverSnapshot::from_app(
+                                        &config,
+                                        snooze.remaining_mins(),
+                                        pomodoro.status_text(),
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -286,6 +342,11 @@ fn main() {
                     &config,
                     &cmd_tx,
                 );
+                popover.refresh(PopoverSnapshot::from_app(
+                    &config,
+                    snooze.remaining_mins(),
+                    pomodoro.status_text(),
+                ));
             }
 
             // 3. Handle automatic snooze expiry after 15 minutes
@@ -301,161 +362,249 @@ fn main() {
                 logger::log_info("15-minute snooze timer expired; resuming");
             }
 
-            // 4. Handle System Tray right/left click
-            if TrayManager::take_tray_click() {
-                let was_timer_active = overlay.timer_active;
-                overlay.stop_frame_timer();
+            // 4. Handle System Tray Left-Click (toggle live floating Popover) & Right-Click (minimal native menu)
+            if let Some(click) = TrayManager::take_tray_click() {
+                match click {
+                    TrayClick::Left => {
+                        popover.toggle_near_cursor(PopoverSnapshot::from_app(
+                            &config,
+                            snooze.remaining_mins(),
+                            pomodoro.status_text(),
+                        ));
+                    }
+                    TrayClick::Right => {
+                        let was_timer_active = overlay.timer_active;
+                        overlay.stop_frame_timer();
 
-                let focus_label = pomodoro.status_text();
-                let chosen = tray.show_context_menu(
-                    &config,
-                    snooze.remaining_mins(),
-                    focus_label.as_deref(),
-                );
+                        let chosen = tray.show_context_menu(&config, snooze.remaining_mins());
 
-                // Reset tick delta and resume timer if visible
-                last_tick = Instant::now();
-                if was_timer_active && fsm.state != CatState::Hidden {
-                    overlay.start_frame_timer();
-                }
+                        last_tick = Instant::now();
+                        if was_timer_active && fsm.state != CatState::Hidden {
+                            overlay.start_frame_timer();
+                        }
 
-                if let Some(action) = chosen {
-                    match action {
-                        TrayAction::ToggleSnooze => {
-                            toggle_snooze(
-                                &mut snooze,
-                                &mut overlay,
-                                &mut bubble,
-                                &mut fsm,
-                                &config,
-                                &cmd_tx,
-                            );
-                        }
-                        TrayAction::ToggleHomeBase => {
-                            config.companion.taskbar_home_base = !config.companion.taskbar_home_base;
-                            fsm.taskbar_home_base = config.companion.taskbar_home_base;
-                            let _ = config.save();
-                            if fsm.taskbar_home_base {
-                                if !snooze.is_active() && fsm.state == CatState::Hidden {
-                                    fsm.enter_home_base();
-                                    overlay.set_click_through(false);
-                                    overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
-                                    overlay.show();
-                                    overlay.start_frame_timer();
+                        if let Some(action) = chosen {
+                            match action {
+                                TrayAction::OpenControls => {
+                                    popover.toggle_near_cursor(PopoverSnapshot::from_app(
+                                        &config,
+                                        snooze.remaining_mins(),
+                                        pomodoro.status_text(),
+                                    ));
                                 }
-                            } else if matches!(
-                                fsm.state,
-                                CatState::HomeBase
-                                    | CatState::Napping
-                                    | CatState::Stretching
-                                    | CatState::LaserChase
-                                    | CatState::ChasingTreat
-                            ) {
-                                fsm.transition_to(CatState::Hidden);
-                                if let Some(b) = bubble.as_mut() {
-                                    b.hide();
+                                TrayAction::SummonCat => {
+                                    summon_cat(
+                                        &mut fsm,
+                                        &mut overlay,
+                                        &sprite_bank,
+                                        &mut bubble,
+                                        current_scale,
+                                        &mut snooze,
+                                        &cmd_tx,
+                                    );
                                 }
-                                overlay.hide();
-                                overlay.stop_frame_timer();
-                            }
-                        }
-                        TrayAction::StartLaserMode => {
-                            if !snooze.is_active() {
-                                fsm.start_laser(30.0);
-                                overlay.set_click_through(false);
-                                overlay.set_frame_interval_ms(16);
-                                overlay.show();
-                                overlay.start_frame_timer();
-                                show_bubble(&mut bubble, &fsm, current_scale, "!", 1.2);
-                            }
-                        }
-                        TrayAction::DropFishTreat => {
-                            if !snooze.is_active() {
-                                spawn_taskbar_treat(&mut treat, &mut fsm, current_scale);
-                                overlay.set_click_through(false);
-                                overlay.set_frame_interval_ms(16);
-                                overlay.show();
-                                overlay.start_frame_timer();
-                            }
-                        }
-                        TrayAction::StartFocus25m => {
-                            pomodoro.start_focus_25m();
-                            let _ = cmd_tx.send(WatcherCommand::SetPomodoroGuard(true));
-                            show_bubble(&mut bubble, &fsm, current_scale, "Focus! 25m", 2.5);
-                        }
-                        TrayAction::StartDeepWork50m => {
-                            pomodoro.start_deep_work_50m();
-                            let _ = cmd_tx.send(WatcherCommand::SetPomodoroGuard(true));
-                            show_bubble(&mut bubble, &fsm, current_scale, "Deep Work! 50m", 2.5);
-                        }
-                        TrayAction::StopFocusGuard => {
-                            pomodoro.stop();
-                            let _ = cmd_tx.send(WatcherCommand::SetPomodoroGuard(false));
-                            show_bubble(&mut bubble, &fsm, current_scale, "Focus ended", 2.0);
-                        }
-                        TrayAction::SetPalette(new_pal) => {
-                            palette = new_pal;
-                            config.companion.palette = new_pal.as_str().to_string();
-                            let _ = config.save();
-                            sprite_bank = SpriteBank::load(
-                                current_scale,
-                                palette,
-                                &config.companion.active_skin,
-                            );
-                        }
-                        TrayAction::SetSkin(skin_name) => {
-                            config.companion.active_skin = skin_name;
-                            let _ = config.save();
-                            sprite_bank = SpriteBank::load(
-                                current_scale,
-                                palette,
-                                &config.companion.active_skin,
-                            );
-                        }
-                        TrayAction::OpenSkinsFolder => {
-                            open_skins_folder(overlay.hwnd);
-                        }
-                        TrayAction::SetActionMode(mode) => {
-                            config.action_mode = mode;
-                            let _ = config.save();
-                            logger::log_info(&format!("Action mode set to {:?}", mode));
-                        }
-                        TrayAction::SetTriggerPreset(preset) => {
-                            config.apply_preset(preset);
-                            let _ = config.save();
-                            let _ = cmd_tx.send(WatcherCommand::UpdateConfig(config.detector.clone()));
-                            logger::log_info(&format!("Trigger preset updated to {:?}", preset));
-                        }
-                        TrayAction::ToggleSound => {
-                            config.sound_enabled = !config.sound_enabled;
-                            let _ = config.save();
-                            logger::log_info(&format!("Sound enabled: {}", config.sound_enabled));
-                        }
-                        TrayAction::ToggleStartWithWindows => {
-                            let target = !config.start_with_windows;
-                            match sync_startup_registry(target) {
-                                Ok(()) => {
-                                    config.start_with_windows = target;
-                                    let _ = config.save();
-                                    logger::log_info(&format!("Start with Windows set to {target}"));
+                                TrayAction::ToggleSnooze => {
+                                    toggle_snooze(
+                                        &mut snooze,
+                                        &mut overlay,
+                                        &mut bubble,
+                                        &mut fsm,
+                                        &config,
+                                        &cmd_tx,
+                                    );
                                 }
-                                Err(e) => {
-                                    logger::log_warn(&format!("Startup registry sync failed: {e}"));
+                                TrayAction::ToggleStartWithWindows => {
+                                    let target = !config.start_with_windows;
+                                    match sync_startup_registry(target) {
+                                        Ok(()) => {
+                                            config.start_with_windows = target;
+                                            let _ = config.save();
+                                            logger::log_info(&format!(
+                                                "Start with Windows set to {target}"
+                                            ));
+                                        }
+                                        Err(e) => logger::log_warn(&format!(
+                                            "Startup registry sync failed: {e}"
+                                        )),
+                                    }
+                                }
+                                TrayAction::OpenConfigFolder => {
+                                    open_config_folder(overlay.hwnd);
+                                }
+                                TrayAction::Quit => {
+                                    logger::log_info("Quit selected from tray menu");
+                                    break;
                                 }
                             }
-                        }
-                        TrayAction::OpenConfigFolder => {
-                            open_config_folder(overlay.hwnd);
-                        }
-                        TrayAction::Quit => {
-                            logger::log_info("Quit selected from tray menu");
-                            break;
                         }
                     }
                 }
             }
 
-            // 5. Drain pending watcher telemetry events
+            // 5. Handle live interactive commands from the floating Quick Control Popover
+            let mut quit_from_popover = false;
+            for cmd in QuickPopover::drain_commands() {
+                match cmd {
+                    PopoverCommand::SetPalette(new_pal) => {
+                        palette = new_pal;
+                        config.companion.palette = new_pal.as_str().to_string();
+                        let _ = config.save();
+                        sprite_bank = SpriteBank::load(
+                            current_scale,
+                            palette,
+                            &config.companion.active_skin,
+                        );
+                        render_current_frame(&mut overlay, &sprite_bank, &fsm);
+                    }
+                    PopoverCommand::CycleSkin => {
+                        let mut skins = vec!["default".to_string()];
+                        skins.extend(list_custom_skins());
+                        let pos = skins
+                            .iter()
+                            .position(|s| *s == config.companion.active_skin)
+                            .unwrap_or(0);
+                        let next_skin = skins[(pos + 1) % skins.len()].clone();
+                        config.companion.active_skin = next_skin;
+                        let _ = config.save();
+                        sprite_bank = SpriteBank::load(
+                            current_scale,
+                            palette,
+                            &config.companion.active_skin,
+                        );
+                        render_current_frame(&mut overlay, &sprite_bank, &fsm);
+                    }
+                    PopoverCommand::OpenSkinsFolder => {
+                        open_skins_folder(overlay.hwnd);
+                    }
+                    PopoverCommand::SetScale(user_scale) => {
+                        config.companion.scale = user_scale.clamp(2, 5);
+                        let _ = config.save();
+                        let target_scale = effective_scale(config.companion.scale, fsm.target_hwnd);
+                        apply_live_scale(
+                            target_scale,
+                            &mut current_scale,
+                            palette,
+                            &config.companion.active_skin,
+                            &mut sprite_bank,
+                            &mut overlay,
+                            &mut fsm,
+                        );
+                    }
+                    PopoverCommand::ToggleActionMode => {
+                        config.action_mode = match config.action_mode {
+                            ActionMode::Swat => ActionMode::NudgeOnly,
+                            ActionMode::NudgeOnly => ActionMode::Swat,
+                        };
+                        let _ = config.save();
+                    }
+                    PopoverCommand::ToggleFocus25m => {
+                        if pomodoro.is_active() {
+                            pomodoro.stop();
+                            let _ = cmd_tx.send(WatcherCommand::SetPomodoroGuard(false));
+                            show_bubble(&mut bubble, &fsm, current_scale, "Focus ended", 2.0);
+                        } else {
+                            pomodoro.start_focus_25m();
+                            let _ = cmd_tx.send(WatcherCommand::SetPomodoroGuard(true));
+                            show_bubble(&mut bubble, &fsm, current_scale, "Focus! 25m", 2.5);
+                        }
+                    }
+                    PopoverCommand::ToggleSnooze => {
+                        toggle_snooze(
+                            &mut snooze,
+                            &mut overlay,
+                            &mut bubble,
+                            &mut fsm,
+                            &config,
+                            &cmd_tx,
+                        );
+                    }
+                    PopoverCommand::ToggleSound => {
+                        config.sound_enabled = !config.sound_enabled;
+                        let _ = config.save();
+                    }
+                    PopoverCommand::ToggleHomeBase => {
+                        config.companion.taskbar_home_base = !config.companion.taskbar_home_base;
+                        fsm.taskbar_home_base = config.companion.taskbar_home_base;
+                        let _ = config.save();
+                        if fsm.taskbar_home_base {
+                            if !snooze.is_active() && fsm.state == CatState::Hidden {
+                                fsm.enter_home_base();
+                                overlay.set_click_through(false);
+                                overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
+                                overlay.show();
+                                render_current_frame(&mut overlay, &sprite_bank, &fsm);
+                                overlay.start_frame_timer();
+                            }
+                        } else if matches!(
+                            fsm.state,
+                            CatState::HomeBase
+                                | CatState::Napping
+                                | CatState::Stretching
+                                | CatState::LaserChase
+                                | CatState::ChasingTreat
+                        ) {
+                            fsm.transition_to(CatState::Hidden);
+                            if let Some(b) = bubble.as_mut() {
+                                b.hide();
+                            }
+                            overlay.hide();
+                            overlay.stop_frame_timer();
+                        }
+                    }
+                    PopoverCommand::StartLaserMode => {
+                        if snooze.is_active() {
+                            snooze.toggle();
+                            overlay.stop_snooze_timer();
+                            let _ = cmd_tx.send(WatcherCommand::SetSnoozed(false));
+                        }
+                        fsm.start_laser(30.0);
+                        overlay.set_click_through(false);
+                        overlay.set_frame_interval_ms(16);
+                        overlay.show();
+                        overlay.start_frame_timer();
+                        show_bubble(&mut bubble, &fsm, current_scale, "!", 1.2);
+                    }
+                    PopoverCommand::DropFishTreat => {
+                        if snooze.is_active() {
+                            snooze.toggle();
+                            overlay.stop_snooze_timer();
+                            let _ = cmd_tx.send(WatcherCommand::SetSnoozed(false));
+                        }
+                        spawn_taskbar_treat(&mut treat, &mut fsm, current_scale);
+                        overlay.set_click_through(false);
+                        overlay.set_frame_interval_ms(16);
+                        overlay.show();
+                        overlay.start_frame_timer();
+                    }
+                    PopoverCommand::SummonCat => {
+                        summon_cat(
+                            &mut fsm,
+                            &mut overlay,
+                            &sprite_bank,
+                            &mut bubble,
+                            current_scale,
+                            &mut snooze,
+                            &cmd_tx,
+                        );
+                    }
+                    PopoverCommand::Quit => {
+                        popover.hide();
+                        quit_from_popover = true;
+                        break;
+                    }
+                }
+                popover.refresh(PopoverSnapshot::from_app(
+                    &config,
+                    snooze.remaining_mins(),
+                    pomodoro.status_text(),
+                ));
+            }
+            if quit_from_popover {
+                logger::log_info("Quit selected from quick popover");
+                break;
+            }
+
+            // 6. Drain pending watcher telemetry events
             while let Ok(event) = event_rx.try_recv() {
                 match event {
                     WatcherEvent::Idle => {
@@ -486,20 +635,16 @@ fn main() {
                     }
                     WatcherEvent::Active(telemetry) => {
                         let target_hwnd = HWND(telemetry.hwnd as *mut _);
-                        let desired_scale = compute_scale(target_hwnd);
-                        if desired_scale != current_scale {
-                            current_scale = desired_scale;
-                            sprite_bank = SpriteBank::load(
-                                current_scale,
-                                palette,
-                                &config.companion.active_skin,
-                            );
-                            overlay.resize(sprite_bank.width(), sprite_bank.height());
-                            fsm.scale = current_scale as f32;
-                            fsm.animator.scale = current_scale as f32;
-                            fsm.animator.max_walk_speed = 120.0 * (current_scale as f32);
-                            fsm.animator.arrival_radius = 28.0 * (current_scale as f32);
-                        }
+                        let desired_scale = effective_scale(config.companion.scale, target_hwnd);
+                        apply_live_scale(
+                            desired_scale,
+                            &mut current_scale,
+                            palette,
+                            &config.companion.active_skin,
+                            &mut sprite_bank,
+                            &mut overlay,
+                            &mut fsm,
+                        );
 
                         let was_hidden = fsm.state == CatState::Hidden;
                         fsm.apply_telemetry(&telemetry);
@@ -512,7 +657,6 @@ fn main() {
                     }
                     WatcherEvent::SwatExecuted(result) => {
                         logger::log_info(&format!("Swat executed: {:?}", result));
-                        println!(">>> [SWAT RESULT]: {:?}", result);
                         if matches!(
                             result,
                             CloseResult::InvokedDirectly | CloseResult::SentCtrlWFallback
@@ -524,11 +668,39 @@ fn main() {
                 }
             }
 
-            // 6. Step animation, physics, Pomodoro & System Monitor on adaptive timer tick
+            // 7. Step animation, physics, fullscreen check, topmost assert & system monitor
             if CatOverlay::take_frame_tick() && fsm.state != CatState::Hidden {
                 let tick_now = Instant::now();
                 let dt = tick_now.duration_since(last_tick).as_secs_f32().clamp(0.001, 1.2);
                 last_tick = tick_now;
+
+                // Fullscreen video / D3D game guard via SHQueryUserNotificationState
+                if browser::is_system_fullscreen_or_game() || fsm.is_fullscreen {
+                    if !hidden_for_fullscreen {
+                        hidden_for_fullscreen = true;
+                        logger::log_debug("Fullscreen app/game detected; hiding overlay temporarily");
+                        if let Some(b) = bubble.as_mut() {
+                            b.hide();
+                        }
+                        if let Some(t) = treat.as_mut() {
+                            t.hide();
+                        }
+                        overlay.hide_preserving_timer();
+                        overlay.set_frame_interval_ms(1000);
+                    }
+                    continue;
+                } else if hidden_for_fullscreen {
+                    hidden_for_fullscreen = false;
+                    logger::log_debug("Exited fullscreen; restoring overlay");
+                    overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
+                    overlay.show();
+                }
+
+                // Periodically re-assert HWND_TOPMOST so taskbar clicks never bury Kiri
+                if tick_now.duration_since(last_topmost_assert) >= Duration::from_secs(2) {
+                    last_topmost_assert = tick_now;
+                    overlay.reassert_topmost();
+                }
 
                 // Track cursor X continuously in LaserChase mode
                 if fsm.state == CatState::LaserChase {
@@ -575,7 +747,6 @@ fn main() {
                     }
                 }
 
-                // Cap physics step dt at 50ms when sleeping at 1-2 FPS so animations advance cleanly
                 let sim_dt = if matches!(fsm.state, CatState::HomeBase | CatState::Napping) {
                     dt.min(0.6)
                 } else {
@@ -589,20 +760,12 @@ fn main() {
                         show_bubble(&mut bubble, &fsm, current_scale, "!", 1.2);
                     }
                     FsmAction::ExecuteSwat => {
-                        println!("\n==================================================");
-                        println!(">>> [IMPACT FRAME 11] Paw slams down on 'X' button!");
-                        println!("==================================================");
-
                         if config.action_mode == ActionMode::Swat {
                             let _ = cmd_tx.send(WatcherCommand::ExecuteSwat);
-                        } else {
-                            println!(">>> [NUDGE MODE] Swat simulated (tab left open).");
                         }
-
                         audio::play_bap(config.sound_enabled);
                     }
                     FsmAction::NudgeOnly => {
-                        println!(">>> [PINNED TAB GUARD] Visual paw nudge played (pinned tab left open).");
                         audio::play_bap(config.sound_enabled);
                     }
                     FsmAction::MercyBribeGranted => {
@@ -633,12 +796,10 @@ fn main() {
                     if !overlay.is_visible {
                         overlay.show();
                     }
-                    let pixels =
-                        sprite_bank.get_frame(fsm.animator.frame_index, fsm.animator.facing);
-                    let (screen_x, screen_y) = fsm.animator.screen_coords();
-                    overlay.update_frame(screen_x, screen_y, pixels);
+                    render_current_frame(&mut overlay, &sprite_bank, &fsm);
 
                     if let Some(b) = bubble.as_mut() {
+                        let (screen_x, screen_y) = fsm.animator.screen_coords();
                         let cat_w = (SPRITE_CELL_SIZE * current_scale as f32) as i32;
                         b.reposition(screen_x, screen_y, cat_w, current_scale);
                         b.tick_expiry(tick_now);
@@ -658,6 +819,7 @@ fn main() {
     // Explicit clean teardown before exit so no ghost tray icon lingers
     let _ = cmd_tx.send(WatcherCommand::Stop);
     unregister_snooze_hotkey(overlay.hwnd);
+    drop(popover);
     drop(bubble);
     drop(treat);
     drop(tray);

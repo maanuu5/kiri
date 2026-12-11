@@ -10,22 +10,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, PostQuitMessage,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    GWL_EXSTYLE, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, ULW_ALPHA, WM_APP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HCURSOR, HICON, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, ULW_ALPHA, WM_APP,
     WM_CAPTURECHANGED, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WINDOW_CLASS_NAME: &windows::core::PCWSTR = &w!("KiriCatOverlayWindowClass");
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
+pub const WM_APP_POPOVER_CMD: u32 = WM_APP + 3;
 pub const FRAME_TIMER_ID: usize = 1;
 pub const SNOOZE_TIMER_ID: usize = 2;
-const ALPHA_HIT_THRESHOLD: u8 = 16;
+const ALPHA_HIT_THRESHOLD: u8 = 0;
 
 /// Raw Win32 mouse event captured from the interactive cat overlay window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub enum OverlayMouseMsg {
     Move { screen_x: i32, screen_y: i32 },
     LeftDown { screen_x: i32, screen_y: i32 },
     LeftUp { screen_x: i32, screen_y: i32 },
+    RightUp { screen_x: i32, screen_y: i32 },
     CaptureLost,
 }
 
@@ -114,8 +118,9 @@ impl CatOverlay {
 
             let _ = RegisterClassExW(&wnd_class);
 
-            // Start interactive (without WS_EX_TRANSPARENT); WM_NCHITTEST passes transparent pixels through.
-            let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            // Start interactive (without WS_EX_TRANSPARENT or WS_EX_NOACTIVATE);
+            // WM_NCHITTEST passes transparent pixels through and WM_MOUSEACTIVATE returns MA_NOACTIVATE.
+            let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -244,17 +249,45 @@ impl CatOverlay {
         }
     }
 
-    /// Shows the overlay window without stealing focus.
+    /// Shows the overlay window without stealing focus and asserts topmost z-order.
     pub fn show(&mut self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNA);
             self.is_visible = true;
+            self.reassert_topmost();
+        }
+    }
+
+    /// Re-asserts `HWND_TOPMOST` so clicking the Windows taskbar never buries Kiri underneath it.
+    pub fn reassert_topmost(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 
     /// Hides the overlay window (returns to 0.0% idle CPU).
     pub fn hide(&mut self) {
         self.stop_frame_timer();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.is_visible = false;
+        }
+    }
+
+    /// Temporarily hides the overlay window (e.g. during fullscreen games/videos) while
+    /// preserving a low-frequency timer so Kiri restores cleanly when fullscreen exits.
+    pub fn hide_preserving_timer(&mut self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             self.is_visible = false;
@@ -423,6 +456,16 @@ fn client_to_screen(lparam: LPARAM) -> (i32, i32) {
     })
 }
 
+#[inline]
+fn screen_cursor_or(lparam: LPARAM) -> (i32, i32) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        (pt.x, pt.y)
+    } else {
+        client_to_screen(lparam)
+    }
+}
+
 /// Window message handler driving pixel-perfect hit-testing, gestures, timers, hotkeys, and wakeups.
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
@@ -436,20 +479,37 @@ unsafe extern "system" fn overlay_wnd_proc(
             let res = HIT_TEST_STATE.with(|st| st.borrow().hit_test(sx, sy));
             LRESULT(res)
         }
+        WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xFFFF) as i16 as isize;
+            if hit == HTCLIENT as isize {
+                if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                    let _ = SetCursor(Some(hand));
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            let (sx, sy) = client_to_screen(lparam);
+            let (sx, sy) = screen_cursor_or(lparam);
             MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::Move { screen_x: sx, screen_y: sy }));
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let (sx, sy) = client_to_screen(lparam);
+            let _ = SetCapture(hwnd);
+            let (sx, sy) = screen_cursor_or(lparam);
             MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::LeftDown { screen_x: sx, screen_y: sy }));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (sx, sy) = client_to_screen(lparam);
+            let _ = ReleaseCapture();
+            let (sx, sy) = screen_cursor_or(lparam);
             MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::LeftUp { screen_x: sx, screen_y: sy }));
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (sx, sy) = screen_cursor_or(lparam);
+            MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::RightUp { screen_x: sx, screen_y: sy }));
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -486,7 +546,7 @@ mod tests {
     fn test_alpha_hit_testing() {
         let mut mask = vec![0u8; 64 * 64];
         mask[10 * 64 + 20] = 255; // Opaque pixel at (20, 10)
-        mask[11 * 64 + 20] = 10;  // Nearly transparent pixel (<= 16)
+        mask[11 * 64 + 20] = 1;   // Tight bounding-box catch pixel (alpha = 1)
 
         let state = HitTestState {
             x: 100,
@@ -498,7 +558,7 @@ mod tests {
         };
 
         assert_eq!(state.hit_test(120, 210), HTCLIENT as isize);
-        assert_eq!(state.hit_test(120, 211), HTTRANSPARENT as isize);
+        assert_eq!(state.hit_test(120, 211), HTCLIENT as isize);
         assert_eq!(state.hit_test(100, 200), HTTRANSPARENT as isize);
         assert_eq!(state.hit_test(50, 210), HTTRANSPARENT as isize);
     }
