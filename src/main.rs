@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 mod animator;
 mod audio;
 mod browser;
+mod bubble;
 mod cat_fsm;
 mod closer;
 mod config;
