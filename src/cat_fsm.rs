@@ -1,9 +1,12 @@
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SM_CYSCREEN,
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow,
+    SystemParametersInfoW, SM_CYSCREEN, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::animator::{AnimationClip, Animator};
@@ -24,6 +27,20 @@ const RAPID_DRAG_SPEED_PX_PER_SEC: f32 = 900.0;
 pub enum CatState {
     /// Hidden from desktop, 0.0% idle CPU.
     Hidden,
+    /// Perched on the Windows taskbar above rcWork.bottom (v2 Home Base).
+    HomeBase,
+    /// Sleeping peacefully on the taskbar after extended user AFK.
+    Napping,
+    /// Waking up from a nap with a stretch before resuming HomeBase.
+    Stretching,
+    /// Short interactive greeting (Wave or Purr) after click/pet.
+    Greeting,
+    /// Being picked up and dragged by the user's cursor.
+    Dragging,
+    /// Chasing the mouse cursor horizontally along the taskbar.
+    LaserChase,
+    /// Sprinting across the taskbar to eat a dropped fish treat.
+    ChasingTreat,
     /// Strike 1: Perched near tab bar edge, flicking tail (Idle).
     Peeking,
     /// Strike 2: Trotting back and forth along tab strip ledge (Walk).
@@ -38,7 +55,7 @@ pub enum CatState {
     SmugExit,
     /// User escaped doomscrolling tab: '?' overhead, trotting off-screen.
     ConfusedAbort,
-    /// Browser minimized/closed while visible: falling with gravity.
+    /// Browser minimized/closed or dropped mid-air: falling with gravity.
     Falling,
 }
 
@@ -53,6 +70,10 @@ pub enum FsmAction {
     ExecuteSwat,
     /// Swat impact frame reached on a pinned tab (visual nudge only, tab left intact).
     NudgeOnly,
+    /// Cat was petted during patrolling/swat escalation and accepted a Mercy Bribe.
+    MercyBribeGranted,
+    /// Cat reached the dropped fish treat on the taskbar.
+    TreatEaten,
     /// Cat has completed its exit and should hide (returning to 0.0% CPU).
     HideOverlay,
 }
@@ -64,6 +85,8 @@ pub struct CatFsm {
     pub animator: Animator,
     pub scale: f32,
     pub allow_close_pinned: bool,
+    pub taskbar_home_base: bool,
+    pub anchored_to_browser: bool,
 
     // Window tracking state
     pub target_hwnd: HWND,
@@ -85,9 +108,25 @@ pub struct CatFsm {
     alert_sound_pending: bool,
     exit_target_x: f32,
 
-    // Falling physics
+    // Falling physics & landing
     pub vel_y: f32,
     gravity: f32,
+    drop_target_y: Option<f32>,
+    drop_target_on_browser: bool,
+    landing_squish_timer: f32,
+
+    // Companion / v2 interactive state
+    drag_offset_x: f32,
+    drag_offset_y: f32,
+    greet_timer: f32,
+    home_patrol_target_x: Option<f32>,
+    home_patrol_wait: f32,
+    pub laser_target_x: Option<f32>,
+    laser_remaining_secs: f32,
+    pub treat_target_x: Option<f32>,
+    mercy_cooldown_until: Option<Instant>,
+    pub mercy_bribe_secs: u64,
+    pub mercy_cooldown_secs: u64,
 
     // Last known browser screen bounds
     last_window_rect: RECT,
@@ -101,6 +140,8 @@ impl CatFsm {
             animator: Animator::new(scale_f),
             scale: scale_f,
             allow_close_pinned: false,
+            taskbar_home_base: true,
+            anchored_to_browser: false,
             target_hwnd: HWND::default(),
             tab_strip_relative: None,
             tab_strip_orientation: None,
@@ -117,6 +158,20 @@ impl CatFsm {
             exit_target_x: 0.0,
             vel_y: 0.0,
             gravity: 1200.0 * scale_f,
+            drop_target_y: None,
+            drop_target_on_browser: false,
+            landing_squish_timer: 0.0,
+            drag_offset_x: 16.0 * scale_f,
+            drag_offset_y: 16.0 * scale_f,
+            greet_timer: 0.0,
+            home_patrol_target_x: None,
+            home_patrol_wait: 0.0,
+            laser_target_x: None,
+            laser_remaining_secs: 0.0,
+            treat_target_x: None,
+            mercy_cooldown_until: None,
+            mercy_bribe_secs: 120,
+            mercy_cooldown_secs: 900,
             last_window_rect: RECT::default(),
         }
     }
@@ -150,7 +205,14 @@ impl CatFsm {
 
         // State escalation handling based on strike level
         match self.state {
-            CatState::Hidden => match strike {
+            CatState::Dragging => {}
+            CatState::Hidden
+            | CatState::HomeBase
+            | CatState::Napping
+            | CatState::Stretching
+            | CatState::Greeting
+            | CatState::LaserChase
+            | CatState::ChasingTreat => match strike {
                 StrikeLevel::Strike1 => self.start_peeking(),
                 StrikeLevel::Strike2 => self.start_patrolling(),
                 StrikeLevel::Strike3 => self.start_swat_escalation(),
@@ -159,7 +221,11 @@ impl CatFsm {
             CatState::Peeking => match strike {
                 StrikeLevel::Strike2 => self.start_patrolling(),
                 StrikeLevel::Strike3 => self.start_swat_escalation(),
-                StrikeLevel::None => self.start_confused_abort(),
+                StrikeLevel::None => {
+                    if !self.anchored_to_browser {
+                        self.start_confused_abort();
+                    }
+                }
                 _ => {}
             },
             CatState::Patrolling => match strike {
@@ -187,24 +253,34 @@ impl CatFsm {
         }
     }
 
-    /// 60 FPS sub-pixel tick: queries live window position, steps physics & animation.
+    /// Frame tick (60 FPS when animating, 2 FPS HomeBase idle, 1 FPS napping):
+    /// queries live window position, steps physics & animation.
     pub fn update(&mut self, dt: f32) -> FsmAction {
         if self.state == CatState::Hidden {
             return FsmAction::None;
         }
 
-        // 1. Live window & focus verification
-        if !self.target_hwnd.0.is_null() {
+        let is_browser_perched = matches!(
+            self.state,
+            CatState::Peeking
+                | CatState::Patrolling
+                | CatState::Alert
+                | CatState::WalkingToTarget
+                | CatState::SwatSequence
+                | CatState::SmugExit
+                | CatState::ConfusedAbort
+        ) || (self.state == CatState::Greeting && self.anchored_to_browser);
+
+        // 1. Live window & focus verification (only while perched on a browser window)
+        if is_browser_perched && !self.target_hwnd.0.is_null() {
             if unsafe { !IsWindow(Some(self.target_hwnd)).as_bool() } {
                 // Browser window closed
-                if self.state != CatState::Falling {
-                    self.start_falling();
-                }
+                self.anchored_to_browser = false;
+                self.start_falling();
             } else if unsafe { IsIconic(self.target_hwnd).as_bool() } {
                 // Browser minimized
-                if self.state != CatState::Falling {
-                    self.start_falling();
-                }
+                self.anchored_to_browser = false;
+                self.start_falling();
             } else {
                 // Live window bounds tracking at 60 FPS
                 let mut rect = RECT::default();
@@ -219,6 +295,7 @@ impl CatFsm {
                         let speed = (dx * dx + dy * dy).sqrt() / dt.max(0.001);
                         if speed > RAPID_DRAG_SPEED_PX_PER_SEC {
                             // Violent window drag shakes the cat off the ledge
+                            self.anchored_to_browser = false;
                             self.start_falling();
                         } else {
                             // Glue horizontally to gentle window drags without lag
@@ -235,6 +312,11 @@ impl CatFsm {
                     && self.state != CatState::Falling
                     && self.state != CatState::ConfusedAbort
                 {
+                    self.anchored_to_browser = false;
+                    if self.taskbar_home_base {
+                        self.enter_home_base();
+                        return FsmAction::None;
+                    }
                     self.transition_to(CatState::Hidden);
                     return FsmAction::HideOverlay;
                 }
@@ -251,6 +333,113 @@ impl CatFsm {
 
         match self.state {
             CatState::Hidden => FsmAction::None,
+
+            CatState::HomeBase => {
+                self.update_home_base(dt);
+                self.animator.update(dt);
+                action
+            }
+
+            CatState::Napping => {
+                self.align_to_taskbar_floor();
+                self.animator.update(dt);
+                action
+            }
+
+            CatState::Stretching => {
+                self.align_to_taskbar_floor();
+                self.animator.update(dt);
+                if self.animator.is_finished {
+                    self.transition_to(CatState::HomeBase);
+                }
+                action
+            }
+
+            CatState::Greeting => {
+                if self.anchored_to_browser {
+                    self.align_to_tab_bar_ledge();
+                } else {
+                    self.align_to_taskbar_floor();
+                }
+                self.animator.update(dt);
+                self.greet_timer -= dt;
+                if self.greet_timer <= 0.0 {
+                    if self.anchored_to_browser {
+                        self.transition_to(CatState::Peeking);
+                        self.animator.play(AnimationClip::Idle);
+                    } else if self.taskbar_home_base {
+                        self.transition_to(CatState::HomeBase);
+                    } else {
+                        self.transition_to(CatState::Hidden);
+                        action = FsmAction::HideOverlay;
+                    }
+                }
+                action
+            }
+
+            CatState::Dragging => {
+                self.animator.update(dt);
+                action
+            }
+
+            CatState::LaserChase => {
+                self.align_to_taskbar_floor();
+                self.laser_remaining_secs -= dt;
+                if self.laser_remaining_secs <= 0.0 {
+                    self.laser_target_x = None;
+                    if self.taskbar_home_base {
+                        self.transition_to(CatState::HomeBase);
+                    } else {
+                        self.transition_to(CatState::Hidden);
+                        action = FsmAction::HideOverlay;
+                    }
+                    return action;
+                }
+
+                if let Some(target_x) = self.laser_target_x {
+                    let sprite_half = (SPRITE_CELL_SIZE * self.scale) * 0.5;
+                    let desired_x = target_x - sprite_half;
+                    let dx = desired_x - self.animator.pos_x;
+                    if dx.abs() > 4.0 {
+                        self.animator.play(AnimationClip::Walk);
+                        self.animator.facing = if dx >= 0.0 {
+                            FacingDirection::Right
+                        } else {
+                            FacingDirection::Left
+                        };
+                        let speed = 220.0 * self.scale;
+                        let step = speed * dt;
+                        if dx.abs() <= step {
+                            self.animator.pos_x = desired_x;
+                        } else {
+                            self.animator.pos_x += dx.signum() * step;
+                        }
+                    } else {
+                        self.animator.play(AnimationClip::Idle);
+                    }
+                }
+                self.animator.update(dt);
+                action
+            }
+
+            CatState::ChasingTreat => {
+                self.align_to_taskbar_floor();
+                if let Some(target_x) = self.treat_target_x {
+                    self.animator.play(AnimationClip::Walk);
+                    let arrived = self.animator.steer_horizontal(target_x, dt);
+                    self.animator.update(dt);
+                    if arrived {
+                        self.treat_target_x = None;
+                        self.greet_timer = 1.4;
+                        self.transition_to(CatState::Greeting);
+                        self.animator.play(AnimationClip::Purr);
+                        action = FsmAction::TreatEaten;
+                    }
+                } else {
+                    self.transition_to(CatState::HomeBase);
+                }
+                action
+            }
 
             CatState::Peeking => {
                 self.align_to_tab_bar_ledge();
@@ -344,8 +533,12 @@ impl CatFsm {
                 } else if self.animator.current_clip == AnimationClip::Walk {
                     let arrived = self.animator.steer_horizontal(self.exit_target_x, dt);
                     if arrived {
-                        self.transition_to(CatState::Hidden);
-                        action = FsmAction::HideOverlay;
+                        if self.taskbar_home_base {
+                            self.enter_home_base();
+                        } else {
+                            self.transition_to(CatState::Hidden);
+                            action = FsmAction::HideOverlay;
+                        }
                     }
                 }
                 action
@@ -364,25 +557,55 @@ impl CatFsm {
                 } else if self.animator.current_clip == AnimationClip::Walk {
                     let arrived = self.animator.steer_horizontal(self.exit_target_x, dt);
                     if arrived {
-                        self.transition_to(CatState::Hidden);
-                        action = FsmAction::HideOverlay;
+                        if self.taskbar_home_base {
+                            self.enter_home_base();
+                        } else {
+                            self.transition_to(CatState::Hidden);
+                            action = FsmAction::HideOverlay;
+                        }
                     }
                 }
                 action
             }
 
             CatState::Falling => {
+                if self.animator.current_clip == AnimationClip::LandingSquish {
+                    self.animator.update(dt);
+                    self.landing_squish_timer -= dt;
+                    if self.landing_squish_timer <= 0.0 {
+                        if self.drop_target_on_browser {
+                            self.drop_target_on_browser = false;
+                            self.drop_target_y = None;
+                            self.anchored_to_browser = true;
+                            self.transition_to(CatState::Peeking);
+                            self.animator.play(AnimationClip::Idle);
+                        } else {
+                            self.drop_target_y = None;
+                            if self.taskbar_home_base {
+                                self.transition_to(CatState::HomeBase);
+                            } else {
+                                self.transition_to(CatState::Hidden);
+                                action = FsmAction::HideOverlay;
+                            }
+                        }
+                    }
+                    return action;
+                }
+
                 self.vel_y += self.gravity * dt;
                 self.animator.pos_y += self.vel_y * dt;
                 self.animator.update(dt);
 
-                // Stop at the active monitor's work-area bottom (right above Windows taskbar)
-                let floor_y = self.monitor_floor_y();
+                // Stop at dropped browser ledge or active monitor's work-area bottom
+                let floor_y = self
+                    .drop_target_y
+                    .unwrap_or_else(|| self.monitor_floor_y());
 
                 if self.animator.pos_y >= floor_y {
                     self.animator.pos_y = floor_y;
-                    self.transition_to(CatState::Hidden);
-                    action = FsmAction::HideOverlay;
+                    self.vel_y = 0.0;
+                    self.landing_squish_timer = 0.25;
+                    self.animator.play(AnimationClip::LandingSquish);
                 }
                 action
             }
@@ -542,6 +765,36 @@ impl CatFsm {
         match new_state {
             CatState::Hidden => {
                 self.swat_fired = false;
+                self.anchored_to_browser = false;
+            }
+            CatState::HomeBase => {
+                self.swat_fired = false;
+                self.anchored_to_browser = false;
+                self.animator.play(AnimationClip::Idle);
+                self.home_patrol_target_x = None;
+                self.home_patrol_wait = 6.0;
+            }
+            CatState::Napping => {
+                self.anchored_to_browser = false;
+                self.animator.play(AnimationClip::Nap);
+            }
+            CatState::Stretching => {
+                self.anchored_to_browser = false;
+                self.animator.play(AnimationClip::Stretch);
+            }
+            CatState::Dragging => {
+                self.anchored_to_browser = false;
+                self.drop_target_y = None;
+                self.drop_target_on_browser = false;
+                self.animator.play(AnimationClip::Dangling);
+            }
+            CatState::LaserChase => {
+                self.anchored_to_browser = false;
+                self.animator.play(AnimationClip::Walk);
+            }
+            CatState::ChasingTreat => {
+                self.anchored_to_browser = false;
+                self.animator.play(AnimationClip::Walk);
             }
             CatState::WalkingToTarget => {
                 self.animator.play(AnimationClip::Walk);
@@ -553,6 +806,228 @@ impl CatFsm {
                 self.animator.play(AnimationClip::SmugLick);
             }
             _ => {}
+        }
+    }
+
+    /// Queries the primary desktop work area (excludes the Windows taskbar) via SPI_GETWORKAREA.
+    pub fn query_primary_work_area() -> RECT {
+        let mut rect = RECT::default();
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut rect as *mut RECT as *mut std::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        if ok.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+            rect
+        } else {
+            let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720);
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: screen_h - 48,
+            }
+        }
+    }
+
+    /// Aligns Y so Kiri sits flush above the taskbar on her current monitor.
+    pub fn align_to_taskbar_floor(&mut self) {
+        self.animator.pos_y = self.monitor_floor_y();
+    }
+
+    /// Places Kiri on the Windows taskbar near the system tray (Home Base mode).
+    pub fn enter_home_base(&mut self) {
+        let work = Self::query_primary_work_area();
+        let sprite_w = SPRITE_CELL_SIZE * self.scale;
+        self.target_hwnd = HWND::default();
+        self.animator.pos_x = (work.right as f32 - sprite_w - 16.0 * self.scale).max(work.left as f32 + 20.0);
+        self.animator.pos_y = work.bottom as f32 - (PAW_OFFSET_Y * self.scale);
+        self.animator.facing = FacingDirection::Left;
+        self.transition_to(CatState::HomeBase);
+    }
+
+    fn update_home_base(&mut self, dt: f32) {
+        self.align_to_taskbar_floor();
+        let work = Self::query_primary_work_area();
+        let min_x = (work.left + 20) as f32;
+        let max_x = ((work.right as f32) - (SPRITE_CELL_SIZE * self.scale) - 16.0 * self.scale).max(min_x + 40.0);
+
+        if let Some(target_x) = self.home_patrol_target_x {
+            self.animator.play(AnimationClip::Walk);
+            let arrived = self.animator.steer_horizontal(target_x, dt);
+            if arrived {
+                self.home_patrol_target_x = None;
+                self.home_patrol_wait = 8.0;
+                self.animator.play(AnimationClip::Idle);
+            }
+        } else {
+            self.animator.play(AnimationClip::Idle);
+            self.home_patrol_wait -= dt;
+            if self.home_patrol_wait <= 0.0 {
+                // Occasional gentle stroll along the right third of the taskbar
+                let home_right = max_x;
+                let home_left = (max_x - 160.0 * self.scale).max(min_x);
+                let next_x = if (self.animator.pos_x - home_right).abs() < 24.0 {
+                    home_left
+                } else {
+                    home_right
+                };
+                self.home_patrol_target_x = Some(next_x);
+            }
+        }
+    }
+
+    /// Whether `WS_EX_TRANSPARENT` should bypass hit-testing (only during SwatSequence).
+    pub fn should_be_click_through(&self) -> bool {
+        matches!(self.state, CatState::SwatSequence)
+    }
+
+    /// Adaptive frame timer interval to guarantee near-0% CPU when resting on taskbar.
+    pub fn recommended_timer_ms(&self) -> u32 {
+        match self.state {
+            CatState::Hidden => 500,
+            CatState::Napping => 1000,
+            CatState::HomeBase if self.home_patrol_target_x.is_none() => 500,
+            _ => 16,
+        }
+    }
+
+    /// Single-click poke interaction.
+    pub fn trigger_poke(&mut self) {
+        match self.state {
+            CatState::Napping => {
+                self.transition_to(CatState::Stretching);
+            }
+            CatState::Dragging | CatState::SwatSequence => {}
+            _ => {
+                self.greet_timer = 0.9;
+                self.transition_to(CatState::Greeting);
+                self.animator.play(AnimationClip::Wave);
+            }
+        }
+    }
+
+    /// Cursor rub / petting interaction. Grants Mercy Bribe if patrolling or pre-impact swatting.
+    pub fn trigger_pet(&mut self, now: Instant) -> Option<FsmAction> {
+        if matches!(
+            self.state,
+            CatState::Patrolling | CatState::Alert | CatState::WalkingToTarget | CatState::SwatSequence
+        ) && !self.swat_fired
+        {
+            let cooldown_ok = match self.mercy_cooldown_until {
+                Some(until) => now >= until,
+                None => true,
+            };
+            if cooldown_ok {
+                self.mercy_cooldown_until = Some(now + Duration::from_secs(self.mercy_cooldown_secs));
+                self.anchored_to_browser = false;
+                self.greet_timer = 1.6;
+                self.transition_to(CatState::Greeting);
+                self.animator.play(AnimationClip::Purr);
+                return Some(FsmAction::MercyBribeGranted);
+            }
+        }
+
+        match self.state {
+            CatState::Dragging => {}
+            _ => {
+                self.greet_timer = 1.4;
+                self.transition_to(CatState::Greeting);
+                self.animator.play(AnimationClip::Purr);
+            }
+        }
+        None
+    }
+
+    /// Begins a user drag-and-drop pick-up at screen coordinates `(cursor_x, cursor_y)`.
+    pub fn start_drag(&mut self, cursor_x: i32, cursor_y: i32) {
+        self.drag_offset_x = cursor_x as f32 - self.animator.pos_x;
+        self.drag_offset_y = cursor_y as f32 - self.animator.pos_y;
+        self.transition_to(CatState::Dragging);
+    }
+
+    /// Moves dangling Kiri while dragged by the user cursor.
+    pub fn drag_to(&mut self, cursor_x: i32, cursor_y: i32) {
+        if self.state != CatState::Dragging {
+            return;
+        }
+        let next_x = cursor_x as f32 - self.drag_offset_x;
+        let dx = next_x - self.animator.pos_x;
+        if dx.abs() > 1.5 {
+            self.animator.facing = if dx > 0.0 {
+                FacingDirection::Right
+            } else {
+                FacingDirection::Left
+            };
+        }
+        self.animator.pos_x = next_x;
+        self.animator.pos_y = cursor_y as f32 - self.drag_offset_y;
+    }
+
+    /// Releases Kiri from drag, optionally landing on top of a visible browser window.
+    pub fn drop_at(&mut self, browser_hwnd: HWND, browser_rect: Option<RECT>) {
+        if self.state != CatState::Dragging {
+            return;
+        }
+        let cat_center_x = self.animator.pos_x + (SPRITE_CELL_SIZE * self.scale) * 0.5;
+        let cat_paw_y = self.animator.pos_y + (PAW_OFFSET_Y * self.scale);
+
+        if let Some(rect) = browser_rect {
+            let ledge_y = (rect.top as f32 - (PAW_OFFSET_Y * self.scale)).max(rect.top.max(0) as f32);
+            let within_x = cat_center_x >= rect.left as f32 && cat_center_x <= rect.right as f32;
+            let above_or_near_ledge = cat_paw_y <= (rect.top as f32 + 48.0 * self.scale);
+            if within_x && above_or_near_ledge {
+                self.target_hwnd = browser_hwnd;
+                self.last_window_rect = rect;
+                self.drop_target_y = Some(ledge_y);
+                self.drop_target_on_browser = true;
+                self.start_falling();
+                return;
+            }
+        }
+
+        self.target_hwnd = HWND::default();
+        self.drop_target_y = None;
+        self.drop_target_on_browser = false;
+        self.start_falling();
+    }
+
+    /// Puts Kiri to sleep on the taskbar when user goes AFK.
+    pub fn start_nap(&mut self) {
+        if matches!(self.state, CatState::HomeBase | CatState::Greeting) {
+            self.align_to_taskbar_floor();
+            self.transition_to(CatState::Napping);
+        }
+    }
+
+    /// Wakes Kiri up from AFK nap with a stretch.
+    pub fn wake_from_nap(&mut self) {
+        if self.state == CatState::Napping {
+            self.transition_to(CatState::Stretching);
+        }
+    }
+
+    /// Starts the 30s Laser Pointer cursor-chase mini-game along the taskbar.
+    pub fn start_laser(&mut self, duration_secs: f32) {
+        self.align_to_taskbar_floor();
+        self.laser_remaining_secs = duration_secs.max(1.0);
+        self.transition_to(CatState::LaserChase);
+    }
+
+    /// Updates cursor target X during LaserChase.
+    pub fn set_laser_cursor_x(&mut self, cursor_x: f32) {
+        self.laser_target_x = Some(cursor_x);
+    }
+
+    /// Sends Kiri sprinting to a dropped Fish Treat X on the taskbar.
+    pub fn chase_treat(&mut self, treat_x: f32) {
+        if !matches!(self.state, CatState::Dragging | CatState::SwatSequence) {
+            self.align_to_taskbar_floor();
+            self.treat_target_x = Some(treat_x);
+            self.transition_to(CatState::ChasingTreat);
         }
     }
 }
@@ -683,5 +1158,67 @@ mod tests {
         fsm.animator.update(0.190);
         let action = fsm.update(0.016);
         assert_eq!(action, FsmAction::NudgeOnly);
+    }
+
+    #[test]
+    fn test_home_base_and_adaptive_timer_and_click_through() {
+        let mut fsm = CatFsm::new(2);
+        fsm.enter_home_base();
+        assert_eq!(fsm.state, CatState::HomeBase);
+        assert!(!fsm.should_be_click_through());
+        assert_eq!(fsm.recommended_timer_ms(), 500);
+
+        fsm.start_nap();
+        assert_eq!(fsm.state, CatState::Napping);
+        assert_eq!(fsm.recommended_timer_ms(), 1000);
+
+        fsm.wake_from_nap();
+        assert_eq!(fsm.state, CatState::Stretching);
+        assert_eq!(fsm.recommended_timer_ms(), 16);
+
+        fsm.transition_to(CatState::SwatSequence);
+        assert!(fsm.should_be_click_through());
+        assert_eq!(fsm.recommended_timer_ms(), 16);
+    }
+
+    #[test]
+    fn test_mercy_bribe_and_cooldown() {
+        let mut fsm = CatFsm::new(2);
+        fsm.transition_to(CatState::Patrolling);
+        let now = Instant::now();
+
+        let res = fsm.trigger_pet(now);
+        assert_eq!(res, Some(FsmAction::MercyBribeGranted));
+        assert_eq!(fsm.state, CatState::Greeting);
+
+        // Cooldown prevents an immediate second bribe during patrolling
+        fsm.transition_to(CatState::Patrolling);
+        let res2 = fsm.trigger_pet(now + Duration::from_secs(10));
+        assert_eq!(res2, None);
+    }
+
+    #[test]
+    fn test_drag_and_drop_onto_browser_vs_floor() {
+        let mut fsm = CatFsm::new(2);
+        fsm.enter_home_base();
+        fsm.animator.pos_x = 400.0;
+        fsm.animator.pos_y = 600.0;
+
+        fsm.start_drag(420, 620);
+        assert_eq!(fsm.state, CatState::Dragging);
+        assert_eq!(fsm.animator.current_clip, AnimationClip::Dangling);
+
+        // Drag above browser ledge
+        let browser = RECT {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 800,
+        };
+        fsm.drag_to(500, 150);
+        fsm.drop_at(HWND(0x1234 as *mut _), Some(browser));
+        assert_eq!(fsm.state, CatState::Falling);
+        assert!(fsm.drop_target_on_browser);
+        assert!(fsm.drop_target_y.is_some());
     }
 }

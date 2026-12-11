@@ -1,5 +1,6 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ptr::null_mut;
+
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -10,9 +11,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostQuitMessage, RegisterClassExW,
-    SetTimer, ShowWindow, UpdateLayeredWindow, HCURSOR, HICON, SW_HIDE, SW_SHOWNA, ULW_ALPHA,
-    WM_APP, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, PostQuitMessage,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    GWL_EXSTYLE, HCURSOR, HICON, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, ULW_ALPHA, WM_APP,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -21,14 +25,57 @@ pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const FRAME_TIMER_ID: usize = 1;
 pub const SNOOZE_TIMER_ID: usize = 2;
+const ALPHA_HIT_THRESHOLD: u8 = 16;
+
+/// Raw Win32 mouse event captured from the interactive cat overlay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayMouseMsg {
+    Move { screen_x: i32, screen_y: i32 },
+    LeftDown { screen_x: i32, screen_y: i32 },
+    LeftUp { screen_x: i32, screen_y: i32 },
+    CaptureLost,
+}
+
+#[derive(Default)]
+struct HitTestState {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    click_through: bool,
+    alpha_mask: Vec<u8>,
+}
+
+impl HitTestState {
+    fn hit_test(&self, screen_x: i32, screen_y: i32) -> isize {
+        if self.click_through || self.width <= 0 || self.height <= 0 {
+            return HTTRANSPARENT as isize;
+        }
+        let lx = screen_x - self.x;
+        let ly = screen_y - self.y;
+        if lx < 0 || ly < 0 || lx >= self.width || ly >= self.height {
+            return HTTRANSPARENT as isize;
+        }
+        let idx = (ly as usize) * (self.width as usize) + (lx as usize);
+        let alpha = self.alpha_mask.get(idx).copied().unwrap_or(0);
+        if alpha > ALPHA_HIT_THRESHOLD {
+            HTCLIENT as isize
+        } else {
+            HTTRANSPARENT as isize
+        }
+    }
+}
 
 thread_local! {
     static FRAME_TICK_PENDING: Cell<bool> = const { Cell::new(false) };
     static HOTKEY_PENDING: Cell<bool> = const { Cell::new(false) };
     static SNOOZE_EXPIRED_PENDING: Cell<bool> = const { Cell::new(false) };
+    static HIT_TEST_STATE: RefCell<HitTestState> = RefCell::new(HitTestState::default());
+    static MOUSE_EVENTS: RefCell<Vec<OverlayMouseMsg>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Win32 layered, transparent, click-through overlay window for rendering the pixel cat.
+/// Win32 layered, topmost overlay window with pixel-perfect WM_NCHITTEST alpha hit-testing
+/// and dynamic WS_EX_TRANSPARENT toggling.
 pub struct CatOverlay {
     pub hwnd: HWND,
     mem_dc: HDC,
@@ -39,6 +86,9 @@ pub struct CatOverlay {
     pub height: i32,
     pub is_visible: bool,
     pub timer_active: bool,
+    pub timer_interval_ms: u32,
+    high_res_active: bool,
+    pub click_through: bool,
 }
 
 impl CatOverlay {
@@ -62,15 +112,10 @@ impl CatOverlay {
                 hIconSm: HICON(null_mut()),
             };
 
-            // Register window class (ignore error if already registered)
             let _ = RegisterClassExW(&wnd_class);
 
-            // Extended styles: Layered, transparent (click-through), topmost, toolwindow, no-activate
-            let ex_style = WS_EX_LAYERED
-                | WS_EX_TRANSPARENT
-                | WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE;
+            // Start interactive (without WS_EX_TRANSPARENT); WM_NCHITTEST passes transparent pixels through.
+            let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -91,6 +136,14 @@ impl CatOverlay {
             let (dib_bitmap, pixel_buffer) = create_dib_section(mem_dc, width, height);
             let old_bitmap = SelectObject(mem_dc, dib_bitmap.into());
 
+            HIT_TEST_STATE.with(|st| {
+                let mut s = st.borrow_mut();
+                s.width = width;
+                s.height = height;
+                s.click_through = false;
+                s.alpha_mask.resize((width * height) as usize, 0);
+            });
+
             Ok(Self {
                 hwnd,
                 mem_dc,
@@ -101,17 +154,63 @@ impl CatOverlay {
                 height,
                 is_visible: false,
                 timer_active: false,
+                timer_interval_ms: 0,
+                high_res_active: false,
+                click_through: false,
             })
         }
     }
 
-    /// Blits a premultiplied BGRA frame to the layered window at signed screen coordinates.
+    /// Enables or disables WS_EX_TRANSPARENT dynamically (true during SwatSequence).
+    pub fn set_click_through(&mut self, transparent: bool) {
+        if self.click_through == transparent {
+            return;
+        }
+        self.click_through = transparent;
+        HIT_TEST_STATE.with(|st| st.borrow_mut().click_through = transparent);
+
+        unsafe {
+            let ex_style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let new_style = if transparent {
+                ex_style | (WS_EX_TRANSPARENT.0 as isize)
+            } else {
+                ex_style & !(WS_EX_TRANSPARENT.0 as isize)
+            };
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, new_style);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// Blits a premultiplied BGRA frame to the layered window at signed screen coordinates,
+    /// updating the alpha hit-test map in lockstep.
     pub fn update_frame(&mut self, screen_x: i32, screen_y: i32, bgra_pixels: &[u8]) {
         unsafe {
-            let buffer_len = (self.width * self.height * 4) as usize;
+            let pixel_count = (self.width * self.height) as usize;
+            let buffer_len = pixel_count * 4;
             if bgra_pixels.len() >= buffer_len && !self.pixel_buffer.is_null() {
-                // Copy frame pixels into top-down DIB memory buffer
                 std::ptr::copy_nonoverlapping(bgra_pixels.as_ptr(), self.pixel_buffer, buffer_len);
+
+                HIT_TEST_STATE.with(|st| {
+                    let mut s = st.borrow_mut();
+                    s.x = screen_x;
+                    s.y = screen_y;
+                    s.width = self.width;
+                    s.height = self.height;
+                    if s.alpha_mask.len() != pixel_count {
+                        s.alpha_mask.resize(pixel_count, 0);
+                    }
+                    for i in 0..pixel_count {
+                        s.alpha_mask[i] = bgra_pixels[i * 4 + 3];
+                    }
+                });
 
                 let pt_dst = POINT {
                     x: screen_x,
@@ -162,28 +261,48 @@ impl CatOverlay {
         }
     }
 
-    /// Starts the 60 FPS Win32 frame timer (16ms interval + 1ms multimedia resolution).
-    pub fn start_frame_timer(&mut self) {
-        if self.timer_active {
+    /// Starts or adjusts the frame timer cadence (e.g. 16ms=60FPS, 500ms=2FPS idle, 1000ms=1FPS nap).
+    pub fn set_frame_interval_ms(&mut self, interval_ms: u32) {
+        let interval_ms = interval_ms.max(16);
+        if self.timer_active && self.timer_interval_ms == interval_ms {
             return;
         }
+        let want_high_res = interval_ms <= 33;
         unsafe {
-            timeBeginPeriod(1);
-            SetTimer(Some(self.hwnd), FRAME_TIMER_ID, 16, None);
+            if self.timer_active {
+                let _ = KillTimer(Some(self.hwnd), FRAME_TIMER_ID);
+            }
+            if want_high_res && !self.high_res_active {
+                timeBeginPeriod(1);
+                self.high_res_active = true;
+            } else if !want_high_res && self.high_res_active {
+                timeEndPeriod(1);
+                self.high_res_active = false;
+            }
+            SetTimer(Some(self.hwnd), FRAME_TIMER_ID, interval_ms, None);
         }
         self.timer_active = true;
+        self.timer_interval_ms = interval_ms;
     }
 
-    /// Stops the 60 FPS timer cleanly so idle CPU returns to 0.0%.
+    pub fn start_frame_timer(&mut self) {
+        self.set_frame_interval_ms(16);
+    }
+
+    /// Stops the active frame timer cleanly so idle CPU returns to 0.0%.
     pub fn stop_frame_timer(&mut self) {
         if !self.timer_active {
             return;
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), FRAME_TIMER_ID);
-            timeEndPeriod(1);
+            if self.high_res_active {
+                timeEndPeriod(1);
+                self.high_res_active = false;
+            }
         }
         self.timer_active = false;
+        self.timer_interval_ms = 0;
         FRAME_TICK_PENDING.with(|f| f.set(false));
     }
 
@@ -212,6 +331,10 @@ impl CatOverlay {
         SNOOZE_EXPIRED_PENDING.with(|f| f.replace(false))
     }
 
+    pub fn drain_mouse_events() -> Vec<OverlayMouseMsg> {
+        MOUSE_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    }
+
     /// Re-allocates the underlying DIB section when DPI scale changes.
     pub fn resize(&mut self, new_width: i32, new_height: i32) {
         if self.width == new_width && self.height == new_height {
@@ -229,6 +352,13 @@ impl CatOverlay {
             self.dib_bitmap = dib;
             self.pixel_buffer = ptr;
             self.old_bitmap = SelectObject(self.mem_dc, dib.into());
+
+            HIT_TEST_STATE.with(|st| {
+                let mut s = st.borrow_mut();
+                s.width = new_width;
+                s.height = new_height;
+                s.alpha_mask.resize((new_width * new_height) as usize, 0);
+            });
         }
     }
 }
@@ -245,13 +375,12 @@ impl Drop for CatOverlay {
     }
 }
 
-/// Helper to create a 32-bit top-down DIB section for UpdateLayeredWindow.
 unsafe fn create_dib_section(hdc: HDC, width: i32, height: i32) -> (HBITMAP, *mut u8) {
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width,
-            biHeight: -height, // Negative height indicates top-down scanlines
+            biHeight: -height,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -278,7 +407,23 @@ unsafe fn create_dib_section(hdc: HDC, width: i32, height: i32) -> (HBITMAP, *mu
     (dib, bits as *mut u8)
 }
 
-/// Window message handler driving 60 FPS frame ticks, tray clicks, hotkeys, and wakeups.
+#[inline]
+fn screen_coords_from_lparam(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+#[inline]
+fn client_to_screen(lparam: LPARAM) -> (i32, i32) {
+    let (lx, ly) = screen_coords_from_lparam(lparam);
+    HIT_TEST_STATE.with(|st| {
+        let s = st.borrow();
+        (s.x + lx, s.y + ly)
+    })
+}
+
+/// Window message handler driving pixel-perfect hit-testing, gestures, timers, hotkeys, and wakeups.
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -286,6 +431,31 @@ unsafe extern "system" fn overlay_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            let (sx, sy) = screen_coords_from_lparam(lparam);
+            let res = HIT_TEST_STATE.with(|st| st.borrow().hit_test(sx, sy));
+            LRESULT(res)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            let (sx, sy) = client_to_screen(lparam);
+            MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::Move { screen_x: sx, screen_y: sy }));
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (sx, sy) = client_to_screen(lparam);
+            MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::LeftDown { screen_x: sx, screen_y: sy }));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (sx, sy) = client_to_screen(lparam);
+            MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::LeftUp { screen_x: sx, screen_y: sy }));
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            MOUSE_EVENTS.with(|q| q.borrow_mut().push(OverlayMouseMsg::CaptureLost));
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == FRAME_TIMER_ID => {
             FRAME_TICK_PENDING.with(|f| f.set(true));
             LRESULT(0)
@@ -305,5 +475,31 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_alpha_hit_testing() {
+        let mut mask = vec![0u8; 64 * 64];
+        mask[10 * 64 + 20] = 255; // Opaque pixel at (20, 10)
+        mask[11 * 64 + 20] = 10;  // Nearly transparent pixel (<= 16)
+
+        let state = HitTestState {
+            x: 100,
+            y: 200,
+            width: 64,
+            height: 64,
+            click_through: false,
+            alpha_mask: mask,
+        };
+
+        assert_eq!(state.hit_test(120, 210), HTCLIENT as isize);
+        assert_eq!(state.hit_test(120, 211), HTTRANSPARENT as isize);
+        assert_eq!(state.hit_test(100, 200), HTTRANSPARENT as isize);
+        assert_eq!(state.hit_test(50, 210), HTTRANSPARENT as isize);
     }
 }
