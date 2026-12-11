@@ -23,6 +23,18 @@ pub enum AnimationClip {
     Confused,
     /// Frame 15: Splayed paws during gravity fall (loop).
     Falling,
+    /// Frames 16..=17: Curled sleeping cat with floating pixel z/Z (700ms/frame, loop).
+    Nap,
+    /// Frame 18: Big cat stretch when waking from AFK (450ms).
+    Stretch,
+    /// Frames 19..=20: Happy closed-eye squint with floating heart (200ms/frame, loop).
+    Purr,
+    /// Frame 21: Sitting paw wave on single click (350ms).
+    Wave,
+    /// Frame 22: Held by scruff with limp/dangling paws during drag (loop).
+    Dangling,
+    /// Frame 23: Brief squash frame upon landing after a drop (150ms).
+    LandingSquish,
 }
 
 struct ClipSpec {
@@ -94,6 +106,42 @@ impl AnimationClip {
                 frame_count: 1,
                 frame_duration: 0.100,
                 loops: true,
+            },
+            Self::Nap => ClipSpec {
+                start_frame: 16,
+                frame_count: 2,
+                frame_duration: 0.700,
+                loops: true,
+            },
+            Self::Stretch => ClipSpec {
+                start_frame: 18,
+                frame_count: 1,
+                frame_duration: 0.450,
+                loops: false,
+            },
+            Self::Purr => ClipSpec {
+                start_frame: 19,
+                frame_count: 2,
+                frame_duration: 0.200,
+                loops: true,
+            },
+            Self::Wave => ClipSpec {
+                start_frame: 21,
+                frame_count: 1,
+                frame_duration: 0.350,
+                loops: false,
+            },
+            Self::Dangling => ClipSpec {
+                start_frame: 22,
+                frame_count: 1,
+                frame_duration: 0.120,
+                loops: true,
+            },
+            Self::LandingSquish => ClipSpec {
+                start_frame: 23,
+                frame_count: 1,
+                frame_duration: 0.150,
+                loops: false,
             },
         }
     }

@@ -144,6 +144,45 @@ impl Default for StatsConfig {
     }
 }
 
+/// Interactive companion & guardian settings stored under `[companion]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompanionConfig {
+    pub taskbar_home_base: bool,
+    pub allow_petting: bool,
+    pub allow_drag_drop: bool,
+    pub mercy_bribe_secs: u64,
+    pub mercy_cooldown_secs: u64,
+    pub afk_nap_secs: u64,
+    pub low_battery_alert_pct: u8,
+    pub hydration_nudge_mins: u64,
+    pub active_skin: String,
+    pub palette: String,
+    pub custom_quotes: Vec<String>,
+}
+
+impl Default for CompanionConfig {
+    fn default() -> Self {
+        Self {
+            taskbar_home_base: true,
+            allow_petting: true,
+            allow_drag_drop: true,
+            mercy_bribe_secs: 120,
+            mercy_cooldown_secs: 900,
+            afk_nap_secs: 300,
+            low_battery_alert_pct: 15,
+            hydration_nudge_mins: 60,
+            active_skin: "default".to_string(),
+            palette: "void".to_string(),
+            custom_quotes: vec![
+                "Back to work.".to_string(),
+                "No reels allowed.".to_string(),
+                "Drink some water.".to_string(),
+            ],
+        }
+    }
+}
+
 /// Root application configuration saved to `%APPDATA%\Kiri\config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -152,6 +191,7 @@ pub struct AppConfig {
     pub sound_enabled: bool,
     pub start_with_windows: bool,
     pub detector: DetectorConfig,
+    pub companion: CompanionConfig,
     pub stats: StatsConfig,
 }
 
@@ -162,6 +202,7 @@ impl Default for AppConfig {
             sound_enabled: true,
             start_with_windows: false,
             detector: DetectorConfig::default(),
+            companion: CompanionConfig::default(),
             stats: StatsConfig::default(),
         }
     }
