@@ -21,6 +21,8 @@ use crate::watcher::BrowserTelemetry;
 /// Paw tip & ground baseline offsets in unscaled 32x32 sprite coordinates (facing right).
 pub const PAW_OFFSET_X: f32 = 26.0;
 pub const PAW_OFFSET_Y: f32 = 24.0;
+/// Visual head top padding in unscaled 32x32 sprite rows (rows 0..=6 are empty in Idle/Walk).
+pub const HEAD_TOP_EMPTY_Y: f32 = 7.0;
 /// Visual feet + 1px dark outline reach row index 24 (bottom edge at 25.0).
 pub const FEET_BOTTOM_Y: f32 = 25.0;
 pub const SPRITE_CELL_SIZE: f32 = 32.0;
@@ -99,6 +101,7 @@ pub struct CatFsm {
     pub target_hwnd: HWND,
     pub tab_strip_relative: Option<RelativeRect>,
     pub tab_strip_orientation: Option<TabStripOrientation>,
+    pub address_bar_relative: Option<RelativeRect>,
     pub close_button_relative: Option<RelativeRect>,
     pub is_maximized: bool,
     pub is_fullscreen: bool,
@@ -153,6 +156,7 @@ impl CatFsm {
             target_hwnd: HWND::default(),
             tab_strip_relative: None,
             tab_strip_orientation: None,
+            address_bar_relative: None,
             close_button_relative: None,
             is_maximized: false,
             is_fullscreen: false,
@@ -190,6 +194,7 @@ impl CatFsm {
         self.target_hwnd = HWND(telemetry.hwnd as *mut _);
         self.tab_strip_relative = telemetry.tab_strip_relative;
         self.tab_strip_orientation = telemetry.tab_strip_orientation;
+        self.address_bar_relative = telemetry.address_bar_relative;
         self.close_button_relative = telemetry.close_button_relative;
         self.is_maximized = telemetry.is_maximized;
         self.is_fullscreen = telemetry.is_fullscreen;
@@ -437,48 +442,71 @@ impl CatFsm {
                     return action;
                 }
 
-                if let Some((target_x, target_y)) = self.laser_target {
-                    let sprite_half_x = (SPRITE_CELL_SIZE * self.scale) * 0.5;
-                    let target_top_y = target_y - (FEET_BOTTOM_Y * self.scale) * 0.6;
-                    let desired_x = target_x - sprite_half_x;
+                if let Some((cursor_x, cursor_y)) = self.laser_target {
+                    let sprite_w = SPRITE_CELL_SIZE * self.scale;
+                    let feet_h = FEET_BOTTOM_Y * self.scale;
+                    let cat_cx = self.animator.pos_x + sprite_w * 0.5;
+                    let cat_cy = self.animator.pos_y + feet_h * 0.6;
 
-                    let work = Self::query_work_area_for_point(
-                        target_x.round() as i32,
-                        target_y.round() as i32,
-                    );
-                    let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
-                    let (clamped_x, clamped_y) = Self::clamp_point_to_rect(
-                        desired_x,
-                        target_top_y,
-                        SPRITE_CELL_SIZE * self.scale,
-                        FEET_BOTTOM_Y * self.scale,
-                        margin,
-                        work,
-                        true,
-                    );
+                    let raw_dx = cursor_x - cat_cx;
+                    let raw_dy = cursor_y - cat_cy;
+                    let raw_dist = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
 
-                    let dx = clamped_x - self.animator.pos_x;
-                    let dy = clamped_y - self.animator.pos_y;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if dist > 4.0 {
-                        self.animator.play(AnimationClip::Walk);
-                        if dx.abs() > 1.0 {
-                            self.animator.facing = if dx >= 0.0 {
+                    // Chase right behind the cursor (stay ~16*scale px behind it so pointer remains unblocked)
+                    let trail_dist = 16.0 * self.scale;
+                    if raw_dist > trail_dist + 2.0 {
+                        let desired_cx = cursor_x - (raw_dx / raw_dist) * trail_dist;
+                        let desired_cy = cursor_y - (raw_dy / raw_dist) * trail_dist;
+                        let desired_x = desired_cx - sprite_w * 0.5;
+                        let desired_y = desired_cy - feet_h * 0.6;
+
+                        let work = Self::query_work_area_for_point(
+                            cursor_x.round() as i32,
+                            cursor_y.round() as i32,
+                        );
+                        let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+                        let (clamped_x, clamped_y) = Self::clamp_point_to_rect(
+                            desired_x,
+                            desired_y,
+                            sprite_w,
+                            feet_h,
+                            margin,
+                            work,
+                            true,
+                        );
+
+                        let dx = clamped_x - self.animator.pos_x;
+                        let dy = clamped_y - self.animator.pos_y;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist > 2.0 {
+                            self.animator.play(AnimationClip::Walk);
+                            if raw_dx.abs() > 1.0 {
+                                self.animator.facing = if raw_dx >= 0.0 {
+                                    FacingDirection::Right
+                                } else {
+                                    FacingDirection::Left
+                                };
+                            }
+                            let speed = 280.0 * self.scale;
+                            let step = speed * dt;
+                            if dist <= step {
+                                self.animator.pos_x = clamped_x;
+                                self.animator.pos_y = clamped_y;
+                            } else {
+                                self.animator.pos_x += (dx / dist) * step;
+                                self.animator.pos_y += (dy / dist) * step;
+                            }
+                        } else {
+                            self.animator.play(AnimationClip::Idle);
+                        }
+                    } else {
+                        if raw_dx.abs() > 2.0 {
+                            self.animator.facing = if raw_dx >= 0.0 {
                                 FacingDirection::Right
                             } else {
                                 FacingDirection::Left
                             };
                         }
-                        let speed = 260.0 * self.scale;
-                        let step = speed * dt;
-                        if dist <= step {
-                            self.animator.pos_x = clamped_x;
-                            self.animator.pos_y = clamped_y;
-                        } else {
-                            self.animator.pos_x += (dx / dist) * step;
-                            self.animator.pos_y += (dy / dist) * step;
-                        }
-                    } else {
                         self.animator.play(AnimationClip::Idle);
                     }
                 }
@@ -711,9 +739,11 @@ impl CatFsm {
 
         // Enforce strict active-monitor rcWork containment across states so Kiri never vanishes
         // off-screen or dips below the Windows taskbar.
+        // Browser-perched states allow empty top sprite padding (-HEAD_TOP_EMPTY_Y * scale)
+        // above work.top so larger scales sit cleanly on the search bar without clipping ears.
         if !matches!(self.state, CatState::Hidden) {
             let clamp_x = !matches!(self.state, CatState::SmugExit | CatState::ConfusedAbort);
-            self.clamp_to_work_area(clamp_x);
+            self.clamp_to_work_area_ext(clamp_x, is_browser_perched);
         }
         action
     }
@@ -757,7 +787,20 @@ impl CatFsm {
         work: RECT,
         clamp_x: bool,
     ) -> (f32, f32) {
-        let min_y = work.top as f32;
+        Self::clamp_point_with_top(x, y, sprite_w, feet_h, 0.0, margin, work, clamp_x)
+    }
+
+    pub fn clamp_point_with_top(
+        x: f32,
+        y: f32,
+        sprite_w: f32,
+        feet_h: f32,
+        top_empty_pad: f32,
+        margin: f32,
+        work: RECT,
+        clamp_x: bool,
+    ) -> (f32, f32) {
+        let min_y = work.top as f32 - top_empty_pad;
         let max_y = (work.bottom as f32 - feet_h).max(min_y);
         let clamped_y = y.clamp(min_y, max_y);
 
@@ -773,18 +816,28 @@ impl CatFsm {
 
     /// Clamps Kiri's position inside the active monitor's `rcWork` bounds.
     pub fn clamp_to_work_area(&mut self, clamp_x: bool) {
+        self.clamp_to_work_area_ext(clamp_x, false);
+    }
+
+    fn clamp_to_work_area_ext(&mut self, clamp_x: bool, allow_top_padding: bool) {
         let sprite_w = SPRITE_CELL_SIZE * self.scale;
         let feet_h = FEET_BOTTOM_Y * self.scale;
+        let top_pad = if allow_top_padding {
+            HEAD_TOP_EMPTY_Y * self.scale
+        } else {
+            0.0
+        };
         let cx = (self.animator.pos_x + sprite_w * 0.5).round() as i32;
         let cy = (self.animator.pos_y + feet_h * 0.5).round() as i32;
         let work = Self::query_work_area_for_point(cx, cy);
         let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
 
-        let (nx, ny) = Self::clamp_point_to_rect(
+        let (nx, ny) = Self::clamp_point_with_top(
             self.animator.pos_x,
             self.animator.pos_y,
             sprite_w,
             feet_h,
+            top_pad,
             margin,
             work,
             clamp_x,
@@ -824,9 +877,72 @@ impl CatFsm {
         }
     }
 
+    /// Computes exact top-left Y so Kiri's feet sit flush on the search/address bar or tab ledge
+    /// across any sprite scale (`2x`..`6x`), keeping her visible ears inside `work.top`.
+    pub fn compute_perch_y(
+        win_top: i32,
+        work: RECT,
+        scale: f32,
+        is_maximized: bool,
+        orientation: Option<TabStripOrientation>,
+        strip: Option<RelativeRect>,
+        addr: Option<RelativeRect>,
+    ) -> f32 {
+        let feet_h = FEET_BOTTOM_Y * scale;
+        let top_pad = HEAD_TOP_EMPTY_Y * scale;
+        let min_perch_y = work.top as f32 - top_pad;
+        let max_perch_y = (work.bottom as f32 - feet_h).max(min_perch_y);
+
+        let raw_y = if orientation == Some(TabStripOrientation::Vertical) {
+            if let Some(a) = addr {
+                let addr_top = (win_top + a.rel_y) as f32;
+                let addr_bottom = addr_top + a.height as f32;
+                if !is_maximized && addr_top - feet_h >= min_perch_y {
+                    addr_top - feet_h
+                } else {
+                    addr_bottom - feet_h
+                }
+            } else {
+                let win_ledge = win_top as f32 - feet_h;
+                if win_ledge >= min_perch_y {
+                    win_ledge
+                } else {
+                    min_perch_y
+                }
+            }
+        } else if let Some(a) = addr {
+            let addr_top = (win_top + a.rel_y) as f32;
+            let addr_bottom = addr_top + a.height as f32;
+            if addr_top - feet_h >= min_perch_y {
+                // Rest feet cleanly on top edge of the search bar pill
+                addr_top - feet_h
+            } else {
+                // Maximized / tall scale (3x..5x): rest feet cleanly on bottom edge of search bar
+                addr_bottom - feet_h
+            }
+        } else if let Some(s) = strip {
+            let strip_top = (win_top + s.rel_y) as f32;
+            let strip_bottom = strip_top + s.height as f32;
+            if !is_maximized && strip_top - feet_h >= min_perch_y {
+                strip_top - feet_h
+            } else {
+                // Estimated search bar divider when address rect wasn't cached yet
+                let approx_search_bottom = strip_bottom + 36.0;
+                if strip_bottom - feet_h >= min_perch_y {
+                    strip_bottom - feet_h
+                } else {
+                    approx_search_bottom - feet_h
+                }
+            }
+        } else {
+            win_top.max(work.top) as f32 - top_pad
+        };
+
+        raw_y.clamp(min_perch_y, max_perch_y)
+    }
+
     /// Computes the target `(x, y)` on top of the browser tab bar / search bar ledge.
     pub fn compute_ledge_target(&self) -> (f32, f32) {
-        let scaled_h = SPRITE_CELL_SIZE * self.scale;
         let work = Self::query_work_area_for_point(
             (self.last_window_rect.left + self.last_window_rect.right) / 2,
             self.last_window_rect.top,
@@ -838,32 +954,23 @@ impl CatFsm {
             (self.last_window_rect.left + 100) as f32
         };
 
-        let raw_y = if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
-            if self.is_maximized || (self.last_window_rect.top as f32) < work.top as f32 + scaled_h {
-                self.last_window_rect.top.max(work.top) as f32
-            } else {
-                (self.last_window_rect.top as f32) - (PAW_OFFSET_Y * self.scale)
-            }
-        } else if let Some(strip) = self.tab_strip_relative {
-            let screen_strip_top = (self.last_window_rect.top + strip.rel_y) as f32;
-            let screen_strip_bottom = screen_strip_top + strip.height as f32;
-
-            if self.is_maximized || screen_strip_top < (work.top as f32 + scaled_h) {
-                let base_y = screen_strip_bottom - (PAW_OFFSET_Y * self.scale);
-                base_y.max(self.last_window_rect.top.max(work.top) as f32)
-            } else {
-                screen_strip_top - (PAW_OFFSET_Y * self.scale)
-            }
-        } else {
-            self.last_window_rect.top.max(work.top) as f32
-        };
+        let raw_y = Self::compute_perch_y(
+            self.last_window_rect.top,
+            work,
+            self.scale,
+            self.is_maximized,
+            self.tab_strip_orientation,
+            self.tab_strip_relative,
+            self.address_bar_relative,
+        );
 
         let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
-        Self::clamp_point_to_rect(
+        Self::clamp_point_with_top(
             raw_x,
             raw_y,
             SPRITE_CELL_SIZE * self.scale,
             FEET_BOTTOM_Y * self.scale,
+            HEAD_TOP_EMPTY_Y * self.scale,
             margin,
             work,
             true,
@@ -1103,10 +1210,16 @@ impl CatFsm {
         if was_on_floor
             || matches!(
                 self.state,
-                CatState::HomeBase | CatState::Napping | CatState::Stretching | CatState::LaserChase
+                CatState::HomeBase | CatState::Napping | CatState::Stretching
             )
         {
             self.align_to_taskbar_floor();
+        } else if matches!(
+            self.state,
+            CatState::Peeking | CatState::Patrolling | CatState::Alert | CatState::WalkingToTarget
+        ) {
+            self.align_to_tab_bar_ledge();
+            self.clamp_to_work_area_ext(true, true);
         } else {
             self.clamp_to_work_area(true);
         }
@@ -1361,6 +1474,7 @@ mod tests {
                 height: 40,
             }),
             tab_strip_orientation: None,
+            address_bar_relative: None,
             close_button_relative: Some(RelativeRect {
                 rel_x: 400,
                 rel_y: 18,
@@ -1415,6 +1529,42 @@ mod tests {
             let _ = fsm.update(0.016);
         }
         assert!(fsm.animator.pos_y < start_y - 100.0);
+    }
+
+    #[test]
+    fn test_search_bar_perch_at_multiple_sizes() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        };
+        let addr = RelativeRect {
+            rel_x: 120,
+            rel_y: 46,
+            width: 1200,
+            height: 36,
+        };
+        let strip = RelativeRect {
+            rel_x: 30,
+            rel_y: 4,
+            width: 1400,
+            height: 40,
+        };
+
+        // At 3x & 4x maximized, feet sit right on addr_bottom (82px) with ears visible above work.top
+        for scale in [2.0, 3.0, 4.0] {
+            let y = CatFsm::compute_perch_y(0, work, scale, true, None, Some(strip), Some(addr));
+            assert!(
+                y + HEAD_TOP_EMPTY_Y * scale >= work.top as f32,
+                "ears clipped off top at scale {scale}"
+            );
+            let feet_y = y + FEET_BOTTOM_Y * scale;
+            assert!(
+                feet_y >= 46.0 && feet_y <= 84.0,
+                "feet_y={feet_y} missed search bar at scale {scale}"
+            );
+        }
     }
 
     #[test]

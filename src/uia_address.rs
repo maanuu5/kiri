@@ -3,6 +3,8 @@ use uiautomation::core::UIAutomation;
 use uiautomation::patterns::UIValuePattern;
 use uiautomation::UIElement;
 
+use crate::browser::WindowRect;
+
 /// Scanner and cache for a browser window's address bar edit control.
 #[derive(Default)]
 pub struct AddressBarScanner {
@@ -16,9 +18,27 @@ impl AddressBarScanner {
     }
 
     /// Clears any cached UIA references.
+    /// Clears any cached UI references.
     pub fn invalidate(&mut self) {
         self.cached_hwnd = None;
         self.cached_element = None;
+    }
+
+    /// Returns the screen bounding rect of the cached address/search bar if available.
+    pub fn bounding_rect(&self) -> Option<WindowRect> {
+        let elem = self.cached_element.as_ref()?;
+        let r = elem.get_bounding_rectangle().ok()?;
+        let wr = WindowRect {
+            left: r.get_left(),
+            top: r.get_top(),
+            right: r.get_right(),
+            bottom: r.get_bottom(),
+        };
+        if wr.width() > 16 && wr.height() > 8 {
+            Some(wr)
+        } else {
+            None
+        }
     }
 
     /// Retrieves the current text/URL from the browser's address bar.

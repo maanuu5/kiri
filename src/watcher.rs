@@ -49,6 +49,7 @@ pub struct BrowserTelemetry {
     pub detector: DetectorStatus,
     pub tab_strip_relative: Option<RelativeRect>,
     pub tab_strip_orientation: Option<TabStripOrientation>,
+    pub address_bar_relative: Option<RelativeRect>,
     pub close_button_relative: Option<RelativeRect>,
     pub is_pinned: bool,
 }
@@ -292,6 +293,9 @@ pub fn spawn_watcher_thread(
                                 detector: status,
                                 tab_strip_relative,
                                 tab_strip_orientation,
+                                address_bar_relative: address_scanner
+                                    .bounding_rect()
+                                    .map(|r| RelativeRect::from_screen(r, browser.window_rect)),
                                 close_button_relative,
                                 is_pinned,
                             };
