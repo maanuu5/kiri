@@ -40,12 +40,14 @@ pub enum CatState {
     Stretching,
     /// Short interactive greeting (Wave or Purr) after click/pet.
     Greeting,
-    /// Being picked up and dragged by the user's cursor.
+    /// Dragged by the user's cursor.
     Dragging,
-    /// Chasing the mouse cursor horizontally along the taskbar.
+    /// Chasing the mouse cursor freely in 2D across the desktop.
     LaserChase,
     /// Sprinting across the taskbar to eat a dropped fish treat.
     ChasingTreat,
+    /// Walking smoothly across the screen up onto the browser tab/search bar ledge.
+    ClimbingToLedge,
     /// Strike 1: Perched near tab bar edge, flicking tail (Idle).
     Peeking,
     /// Strike 2: Trotting back and forth along tab strip ledge (Walk).
@@ -126,9 +128,10 @@ pub struct CatFsm {
     greet_timer: f32,
     home_patrol_target_x: Option<f32>,
     home_patrol_wait: f32,
-    pub laser_target_x: Option<f32>,
+    pub laser_target: Option<(f32, f32)>,
     laser_remaining_secs: f32,
     pub treat_target_x: Option<f32>,
+    climb_target_state: CatState,
     mercy_cooldown_until: Option<Instant>,
     pub mercy_bribe_secs: u64,
     pub mercy_cooldown_secs: u64,
@@ -171,9 +174,10 @@ impl CatFsm {
             greet_timer: 0.0,
             home_patrol_target_x: None,
             home_patrol_wait: 0.0,
-            laser_target_x: None,
+            laser_target: None,
             laser_remaining_secs: 0.0,
             treat_target_x: None,
+            climb_target_state: CatState::Peeking,
             mercy_cooldown_until: None,
             mercy_bribe_secs: 120,
             mercy_cooldown_secs: 900,
@@ -236,10 +240,30 @@ impl CatFsm {
             | CatState::Greeting
             | CatState::LaserChase
             | CatState::ChasingTreat => match strike {
-                StrikeLevel::Strike1 => self.start_peeking(),
-                StrikeLevel::Strike2 => self.start_patrolling(),
-                StrikeLevel::Strike3 => self.start_swat_escalation(),
+                StrikeLevel::Strike1 => self.begin_climb_to(CatState::Peeking),
+                StrikeLevel::Strike2 => self.begin_climb_to(CatState::Patrolling),
+                StrikeLevel::Strike3 => self.begin_climb_to(CatState::Alert),
                 StrikeLevel::None => {}
+            },
+            CatState::ClimbingToLedge => match strike {
+                StrikeLevel::Strike1 => {
+                    if self.climb_target_state == CatState::Patrolling {
+                        self.climb_target_state = CatState::Peeking;
+                    }
+                }
+                StrikeLevel::Strike2 => {
+                    if self.climb_target_state == CatState::Peeking {
+                        self.climb_target_state = CatState::Patrolling;
+                    }
+                }
+                StrikeLevel::Strike3 => self.climb_target_state = CatState::Alert,
+                StrikeLevel::None => {
+                    if self.taskbar_home_base {
+                        self.start_falling();
+                    } else {
+                        self.start_confused_abort();
+                    }
+                }
             },
             CatState::Peeking => match strike {
                 StrikeLevel::Strike2 => self.start_patrolling(),
@@ -285,7 +309,8 @@ impl CatFsm {
 
         let is_browser_perched = matches!(
             self.state,
-            CatState::Peeking
+            CatState::ClimbingToLedge
+                | CatState::Peeking
                 | CatState::Patrolling
                 | CatState::Alert
                 | CatState::WalkingToTarget
@@ -398,11 +423,12 @@ impl CatFsm {
             }
 
             CatState::LaserChase => {
-                self.align_to_taskbar_floor();
                 self.laser_remaining_secs -= dt;
                 if self.laser_remaining_secs <= 0.0 {
-                    self.laser_target_x = None;
-                    if self.taskbar_home_base {
+                    self.laser_target = None;
+                    if self.animator.pos_y < self.monitor_floor_y() - 4.0 {
+                        self.start_falling();
+                    } else if self.taskbar_home_base {
                         self.transition_to(CatState::HomeBase);
                     } else {
                         self.transition_to(CatState::Hidden);
@@ -411,29 +437,85 @@ impl CatFsm {
                     return action;
                 }
 
-                if let Some(target_x) = self.laser_target_x {
-                    let sprite_half = (SPRITE_CELL_SIZE * self.scale) * 0.5;
-                    let desired_x = target_x - sprite_half;
-                    let dx = desired_x - self.animator.pos_x;
-                    if dx.abs() > 4.0 {
+                if let Some((target_x, target_y)) = self.laser_target {
+                    let sprite_half_x = (SPRITE_CELL_SIZE * self.scale) * 0.5;
+                    let target_top_y = target_y - (FEET_BOTTOM_Y * self.scale) * 0.6;
+                    let desired_x = target_x - sprite_half_x;
+
+                    let work = Self::query_work_area_for_point(
+                        target_x.round() as i32,
+                        target_y.round() as i32,
+                    );
+                    let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+                    let (clamped_x, clamped_y) = Self::clamp_point_to_rect(
+                        desired_x,
+                        target_top_y,
+                        SPRITE_CELL_SIZE * self.scale,
+                        FEET_BOTTOM_Y * self.scale,
+                        margin,
+                        work,
+                        true,
+                    );
+
+                    let dx = clamped_x - self.animator.pos_x;
+                    let dy = clamped_y - self.animator.pos_y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > 4.0 {
                         self.animator.play(AnimationClip::Walk);
-                        self.animator.facing = if dx >= 0.0 {
-                            FacingDirection::Right
-                        } else {
-                            FacingDirection::Left
-                        };
-                        let speed = 220.0 * self.scale;
+                        if dx.abs() > 1.0 {
+                            self.animator.facing = if dx >= 0.0 {
+                                FacingDirection::Right
+                            } else {
+                                FacingDirection::Left
+                            };
+                        }
+                        let speed = 260.0 * self.scale;
                         let step = speed * dt;
-                        if dx.abs() <= step {
-                            self.animator.pos_x = desired_x;
+                        if dist <= step {
+                            self.animator.pos_x = clamped_x;
+                            self.animator.pos_y = clamped_y;
                         } else {
-                            self.animator.pos_x += dx.signum() * step;
+                            self.animator.pos_x += (dx / dist) * step;
+                            self.animator.pos_y += (dy / dist) * step;
                         }
                     } else {
                         self.animator.play(AnimationClip::Idle);
                     }
                 }
                 self.animator.update(dt);
+                action
+            }
+
+            CatState::ClimbingToLedge => {
+                let (target_x, target_y) = self.compute_ledge_target();
+                let dx = target_x - self.animator.pos_x;
+                let dy = target_y - self.animator.pos_y;
+                let dist = (dx * dx + dy * dy).sqrt();
+
+                self.animator.play(AnimationClip::Walk);
+                if dx.abs() > 1.0 {
+                    self.animator.facing = if dx >= 0.0 {
+                        FacingDirection::Right
+                    } else {
+                        FacingDirection::Left
+                    };
+                }
+
+                let speed = 260.0 * self.scale;
+                let step = speed * dt;
+                if dist <= step + 2.0 {
+                    self.animator.pos_x = target_x;
+                    self.animator.pos_y = target_y;
+                    match self.climb_target_state {
+                        CatState::Patrolling => self.start_patrolling(),
+                        CatState::Alert => self.start_swat_escalation(),
+                        _ => self.start_peeking(),
+                    }
+                } else {
+                    self.animator.pos_x += (dx / dist) * step;
+                    self.animator.pos_y += (dy / dist) * step;
+                    self.animator.update(dt);
+                }
                 action
             }
 
@@ -742,16 +824,21 @@ impl CatFsm {
         }
     }
 
-    /// Aligns Y coordinate and perching ledge with the browser tab bar, clamped within active `rcWork`.
-    pub fn align_to_tab_bar_ledge(&mut self) {
+    /// Computes the target `(x, y)` on top of the browser tab bar / search bar ledge.
+    pub fn compute_ledge_target(&self) -> (f32, f32) {
         let scaled_h = SPRITE_CELL_SIZE * self.scale;
         let work = Self::query_work_area_for_point(
             (self.last_window_rect.left + self.last_window_rect.right) / 2,
             self.last_window_rect.top,
         );
 
+        let raw_x = if let Some(strip) = self.tab_strip_relative {
+            (self.last_window_rect.left + strip.rel_x + 40) as f32
+        } else {
+            (self.last_window_rect.left + 100) as f32
+        };
+
         let raw_y = if self.tab_strip_orientation == Some(TabStripOrientation::Vertical) {
-            // Vertical Tabs Guard (Edge/Brave/Vivaldi): perch along top toolbar edge
             if self.is_maximized || (self.last_window_rect.top as f32) < work.top as f32 + scaled_h {
                 self.last_window_rect.top.max(work.top) as f32
             } else {
@@ -762,19 +849,31 @@ impl CatFsm {
             let screen_strip_bottom = screen_strip_top + strip.height as f32;
 
             if self.is_maximized || screen_strip_top < (work.top as f32 + scaled_h) {
-                // Maximized window: perches along the tab-bar/address-bar divider
                 let base_y = screen_strip_bottom - (PAW_OFFSET_Y * self.scale);
                 base_y.max(self.last_window_rect.top.max(work.top) as f32)
             } else {
-                // Windowed mode: feet sit flush on top of the tab bar
                 screen_strip_top - (PAW_OFFSET_Y * self.scale)
             }
         } else {
             self.last_window_rect.top.max(work.top) as f32
         };
 
-        let max_y = (work.bottom as f32 - (FEET_BOTTOM_Y * self.scale)).max(work.top as f32);
-        self.animator.pos_y = raw_y.clamp(work.top as f32, max_y);
+        let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+        Self::clamp_point_to_rect(
+            raw_x,
+            raw_y,
+            SPRITE_CELL_SIZE * self.scale,
+            FEET_BOTTOM_Y * self.scale,
+            margin,
+            work,
+            true,
+        )
+    }
+
+    /// Aligns Y coordinate and perching ledge with the browser tab bar, clamped within active `rcWork`.
+    pub fn align_to_tab_bar_ledge(&mut self) {
+        let (_, y) = self.compute_ledge_target();
+        self.animator.pos_y = y;
     }
 
     fn update_patrol(&mut self, dt: f32) {
@@ -813,14 +912,26 @@ impl CatFsm {
         }
     }
 
-    fn start_peeking(&mut self) {
-        self.align_to_tab_bar_ledge();
-        // Spawn near the left side of the tab strip
-        if let Some(strip) = self.tab_strip_relative {
-            self.animator.pos_x = (self.last_window_rect.left + strip.rel_x + 40) as f32;
-        } else {
-            self.animator.pos_x = (self.last_window_rect.left + 100) as f32;
+    /// Starts walking smoothly across the screen up to the browser ledge instead of teleporting.
+    fn begin_climb_to(&mut self, target_state: CatState) {
+        if self.state == CatState::Hidden {
+            let work = Self::query_primary_work_area();
+            let sprite_size = SPRITE_CELL_SIZE * self.scale;
+            let feet_h = FEET_BOTTOM_Y * self.scale;
+            let margin = WORK_AREA_MARGIN_UNSCALED * self.scale;
+            self.animator.pos_x =
+                (work.right as f32 - sprite_size - 16.0 * self.scale).max(work.left as f32 + margin);
+            self.animator.pos_y = (work.bottom as f32 - feet_h).max(work.top as f32);
         }
+        self.climb_target_state = target_state;
+        self.transition_to(CatState::ClimbingToLedge);
+        self.animator.play(AnimationClip::Walk);
+    }
+
+    fn start_peeking(&mut self) {
+        let (tx, ty) = self.compute_ledge_target();
+        self.animator.pos_x = tx;
+        self.animator.pos_y = ty;
         self.animator.facing = FacingDirection::Right;
         self.transition_to(CatState::Peeking);
         self.animator.play(AnimationClip::Idle);
@@ -1175,16 +1286,18 @@ impl CatFsm {
         }
     }
 
-    /// Starts the 30s Laser Pointer cursor-chase mini-game along the taskbar.
+    /// Starts the 30s 2D Laser Pointer cursor-chase mini-game across the entire screen.
     pub fn start_laser(&mut self, duration_secs: f32) {
-        self.align_to_taskbar_floor();
+        if self.state == CatState::Hidden {
+            self.enter_home_base();
+        }
         self.laser_remaining_secs = duration_secs.max(1.0);
         self.transition_to(CatState::LaserChase);
     }
 
-    /// Updates cursor target X during LaserChase.
-    pub fn set_laser_cursor_x(&mut self, cursor_x: f32) {
-        self.laser_target_x = Some(cursor_x);
+    /// Updates 2D cursor target `(x, y)` during LaserChase.
+    pub fn set_laser_cursor_pos(&mut self, cursor_x: f32, cursor_y: f32) {
+        self.laser_target = Some((cursor_x, cursor_y));
     }
 
     /// Sends Kiri sprinting to a dropped Fish Treat X on the taskbar.
@@ -1265,8 +1378,16 @@ mod tests {
             },
         };
 
-        // Strike 1 -> Peeking
+        // Strike 1 -> walks smoothly up toward browser ledge (ClimbingToLedge), then Peeking
         fsm.apply_telemetry(&telemetry);
+        assert_eq!(fsm.state, CatState::ClimbingToLedge);
+
+        for _ in 0..450 {
+            let _ = fsm.update(0.016);
+            if fsm.state != CatState::ClimbingToLedge {
+                break;
+            }
+        }
         assert_eq!(fsm.state, CatState::Peeking);
 
         // Strike 2 -> Patrolling
@@ -1278,6 +1399,22 @@ mod tests {
         telemetry.detector.current_strike = StrikeLevel::Strike3;
         fsm.apply_telemetry(&telemetry);
         assert_eq!(fsm.state, CatState::Alert);
+    }
+
+    #[test]
+    fn test_2d_laser_chase_moves_across_entire_screen() {
+        let mut fsm = CatFsm::new(3);
+        fsm.enter_home_base();
+        let start_y = fsm.animator.pos_y;
+        fsm.start_laser(30.0);
+        assert_eq!(fsm.state, CatState::LaserChase);
+
+        // Aim cursor near top-left of screen well above the taskbar
+        fsm.set_laser_cursor_pos(120.0, 140.0);
+        for _ in 0..30 {
+            let _ = fsm.update(0.016);
+        }
+        assert!(fsm.animator.pos_y < start_y - 100.0);
     }
 
     #[test]

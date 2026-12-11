@@ -610,7 +610,8 @@ fn main() {
                     WatcherEvent::Idle => {
                         let is_browser_patrol = matches!(
                             fsm.state,
-                            CatState::Peeking
+                            CatState::ClimbingToLedge
+                                | CatState::Peeking
                                 | CatState::Patrolling
                                 | CatState::Alert
                                 | CatState::WalkingToTarget
@@ -646,9 +647,9 @@ fn main() {
                             &mut fsm,
                         );
 
-                        let was_hidden = fsm.state == CatState::Hidden;
+                        let prev_state = fsm.state;
                         fsm.apply_telemetry(&telemetry);
-                        if was_hidden && fsm.state != CatState::Hidden {
+                        if fsm.state != CatState::Hidden && prev_state != fsm.state {
                             last_tick = Instant::now();
                             overlay.set_click_through(fsm.should_be_click_through());
                             overlay.set_frame_interval_ms(fsm.recommended_timer_ms());
@@ -742,11 +743,11 @@ fn main() {
                     overlay.reassert_topmost();
                 }
 
-                // Track cursor X continuously in LaserChase mode
+                // Track 2D cursor `(x, y)` continuously in LaserChase mode anywhere on screen
                 if fsm.state == CatState::LaserChase {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
-                        fsm.set_laser_cursor_x(pt.x as f32);
+                        fsm.set_laser_cursor_pos(pt.x as f32, pt.y as f32);
                     }
                 }
 
@@ -833,11 +834,14 @@ fn main() {
                 if let Some(t) = treat.as_mut() {
                     if t.is_visible {
                         let cat_cx = fsm.animator.pos_x + (SPRITE_CELL_SIZE * current_scale as f32) * 0.5;
+                        let cat_feet_y = fsm.animator.pos_y + (25.0 * current_scale as f32);
                         let treat_cx = t.x as f32 + 7.0 * ((current_scale / 2).clamp(1, 3) as f32);
+                        let treat_bottom_y = t.y as f32 + 9.0 * ((current_scale / 2).clamp(1, 3) as f32);
                         if matches!(
                             fsm.state,
                             CatState::HomeBase | CatState::LaserChase | CatState::ChasingTreat
                         ) && (cat_cx - treat_cx).abs() <= 18.0 * (current_scale as f32)
+                            && (cat_feet_y - treat_bottom_y).abs() <= 24.0 * (current_scale as f32)
                         {
                             t.hide();
                             fsm.treat_target_x = None;
