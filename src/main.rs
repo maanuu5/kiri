@@ -17,6 +17,7 @@ mod closer;
 mod config;
 mod detector;
 mod hygiene;
+mod input;
 mod logger;
 mod overlay;
 mod sprite;
@@ -286,6 +287,7 @@ fn main() {
                         println!(">>> [PINNED TAB GUARD] Visual paw nudge played (pinned tab left open).");
                         audio::play_bap(config.sound_enabled);
                     }
+                    FsmAction::MercyBribeGranted | FsmAction::TreatEaten => {}
                     FsmAction::HideOverlay => {
                         overlay.hide();
                     }
